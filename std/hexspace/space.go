@@ -20,27 +20,41 @@ type Position struct{ p engine.Point }
 // Point returns the position.
 func (p *Position) Point() engine.Point { return p.p }
 
-// Body is the circle an entity occupies for terrain collision.
-type Body struct{ radius float32 }
+// Body is the circle an entity occupies for terrain collision and, if solid, for blocking other solid bodies.
+type Body struct {
+	radius float32
+	solid  bool
+}
 
 // Radius returns the body's radius in metres.
 func (b *Body) Radius() float32 { return b.radius }
 
-// UnmarshalTOML decodes { radius = metres } from a template.
+// Solid reports whether the body blocks, and is blocked by, other solid bodies.
+func (b *Body) Solid() bool { return b.solid }
+
+// UnmarshalTOML decodes { radius = metres, solid = bool } from a template; solid is optional and false when absent.
 func (b *Body) UnmarshalTOML(v any) error {
 	m, ok := v.(map[string]any)
 	if !ok {
 		return fmt.Errorf("hexspace: body must be a table, got %T", v)
 	}
 	for k, x := range m {
-		if k != "radius" {
+		switch k {
+		case "radius":
+			f, ok := number(x)
+			if !ok || f < 0 {
+				return fmt.Errorf("hexspace: body radius must be a non-negative number, got %v", x)
+			}
+			b.radius = float32(f)
+		case "solid":
+			t, ok := x.(bool)
+			if !ok {
+				return fmt.Errorf("hexspace: body solid must be a boolean, got %v", x)
+			}
+			b.solid = t
+		default:
 			return fmt.Errorf("hexspace: body has unknown field %q", k)
 		}
-		f, ok := number(x)
-		if !ok || f < 0 {
-			return fmt.Errorf("hexspace: body radius must be a non-negative number, got %v", x)
-		}
-		b.radius = float32(f)
 	}
 	return nil
 }
@@ -144,6 +158,7 @@ type Space struct {
 	palette  []engine.Ref[Terrain]
 	flags    []uint8
 	index    index
+	solids   solidSet
 	extent   float32 // the largest hitbox Extent as of the last index pass
 	queries  uint64
 }
@@ -202,6 +217,7 @@ func newSpace(h Handles, generate func(s *engine.Engine, layer, cq, cr int32, ce
 	n := int(h.cfg.ChunkSize)
 	sp := &Space{Handles: h, g: newGeom(h.cfg), generate: generate, scratch: make([]engine.Ref[Terrain], n*n)}
 	sp.index.g = &sp.g
+	sp.solids.index.g = &sp.g
 	sp.reset()
 	return sp
 }
@@ -486,20 +502,28 @@ func (sp *Space) blocked(x, y float32, layer int32, radius float32) bool {
 	return false
 }
 
+// advance returns where st takes a body at pos this tick; false if it stands still.
+func (sp *Space) advance(pos *engine.Point, st *Steer) (float32, float32, bool) {
+	if st.Speed <= 0 || (st.X == 0 && st.Y == 0) {
+		return 0, 0, false
+	}
+	step := st.Speed / sp.cfg.TicksPerSecond / float32(hypot(st.X, st.Y))
+	return pos.X + st.X*step, pos.Y + st.Y*step, true
+}
+
 func (sp *Space) motion(s *engine.Engine) {
 	sp.refreshFlags()
 	for _, row := range engine.Query3(s, sp.Position, sp.Body, sp.Steer) {
-		st := row.C
-		if st.Speed <= 0 || (st.X == 0 && st.Y == 0) {
-			continue
+		if row.B.solid {
+			continue // moved below, one at a time in index order
 		}
 		pos := &row.A.p
-		step := st.Speed / sp.cfg.TicksPerSecond / float32(hypot(st.X, st.Y))
-		nx, ny := pos.X+st.X*step, pos.Y+st.Y*step
-		if !sp.blocked(nx, ny, layerOf(pos.Z), row.B.radius) {
+		nx, ny, ok := sp.advance(pos, row.C)
+		if ok && !sp.blocked(nx, ny, layerOf(pos.Z), row.B.radius) {
 			pos.X, pos.Y = nx, ny
 		}
 	}
+	sp.moveSolids(s)
 	for e, pos := range engine.Query1(s, sp.Position) {
 		if sp.Body.Has(s, e) {
 			continue // a part with a Body moves itself

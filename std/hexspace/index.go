@@ -69,8 +69,17 @@ func resize[T any](s []T, n int) []T {
 }
 
 func (ix *index) near(p engine.Point, radius float32, buf []engine.Entity) []engine.Entity {
+	for _, i := range ix.match(p, radius) {
+		buf = append(buf, ix.ents[i])
+	}
+	return buf
+}
+
+// match returns the entries whose point is within radius of p, in index order, in a scratch slice the next call reuses.
+func (ix *index) match(p engine.Point, radius float32) []int32 {
+	found := ix.found[:0]
 	if len(ix.ents) == 0 || radius < 0 {
-		return buf
+		return found
 	}
 	layer := layerOf(p.Z)
 	dl := int32(float64(radius) / ix.g.layerGap)
@@ -80,12 +89,12 @@ func (ix *index) near(p engine.Point, radius float32, buf []engine.Entity) []eng
 	if cells > int64(len(ix.ents)) {
 		for i, q := range ix.pts {
 			if !ix.ents[i].IsZero() && ix.g.distance(p, q) <= radius {
-				buf = append(buf, ix.ents[i])
+				found = append(found, int32(i))
 			}
 		}
-		return buf
+		ix.found = found
+		return found
 	}
-	found := ix.found[:0]
 	for l := layer - dl; l <= layer+dl; l++ {
 		for gy := gy0; gy <= gy1; gy++ {
 			for gx := gx0; gx <= gx1; gx++ {
@@ -100,11 +109,23 @@ func (ix *index) near(p engine.Point, radius float32, buf []engine.Entity) []eng
 		}
 	}
 	slices.Sort(found) // both paths give index order, whichever the radius picks
-	for _, i := range found {
-		buf = append(buf, ix.ents[i])
-	}
 	ix.found = found
-	return buf
+	return found
+}
+
+// has reports whether e is indexed at p.
+func (ix *index) has(e engine.Entity, p engine.Point) bool {
+	if len(ix.ents) == 0 {
+		return false
+	}
+	k := gridKey(ix.gridOf(p.X), ix.gridOf(p.Y), layerOf(p.Z))
+	s := ix.slot(k)
+	for _, i := range ix.order[ix.start[s]:ix.start[s+1]] {
+		if ix.ents[i] == e {
+			return true
+		}
+	}
+	return false
 }
 
 // forget blanks e's entry; p is its Position, which is where the last pass indexed it, since only motion moves an indexed entity.

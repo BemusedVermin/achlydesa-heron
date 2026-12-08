@@ -206,7 +206,7 @@ func TestBlocked(t *testing.T) {
 }
 
 func TestBodyDecoding(t *testing.T) {
-	tmpl := "[template.a]\nbody = { radius = 0.4 }\n[template.b]\nbody = { radius = 1 }\n"
+	tmpl := "[template.a]\nbody = { radius = 0.4 }\n[template.b]\nbody = { radius = 1, solid = true }\n"
 	if _, _, err := terrainSpace(t, tmpl); err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +214,7 @@ func TestBodyDecoding(t *testing.T) {
 		"[template.a]\nbody = { size = 0.4 }\n",
 		"[template.a]\nbody = { radius = -1 }\n",
 		"[template.a]\nbody = { radius = \"big\" }\n",
+		"[template.a]\nbody = { radius = 0.4, solid = 1 }\n",
 		"[template.a]\nposition = { x = 1.0 }\n",
 	} {
 		if _, _, err := terrainSpace(t, bad); err == nil {

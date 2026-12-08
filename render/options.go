@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 
+	engine "github.com/BemusedVermin/achlydesa-heron/engine"
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
@@ -25,6 +26,7 @@ type Options struct {
 	Colors ColorOptions
 	Layout LayoutOptions
 	Stats  StatsOptions
+	Input  InputOptions
 }
 
 // CameraOptions bounds and steps the camera.
@@ -57,6 +59,8 @@ type KeyOptions struct {
 	Overlay ebiten.Key
 	// Inspector toggles the entity inspector.
 	Inspector ebiten.Key
+	// Pause toggles Viewer.Paused.
+	Pause ebiten.Key
 }
 
 // MouseOptions binds the viewer's mouse use; MouseNone unbinds a button. Bound buttons must be distinct.
@@ -92,6 +96,12 @@ type LayoutOptions struct {
 }
 
 // StatsOptions sizes the step timing statistics.
+// InputOptions bounds the queue of input actions waiting to be stepped.
+type InputOptions struct {
+	// QueueCap is the most input actions the viewer holds for later ticks (while paused, or beyond engine.MaxInputActions a tick); actions past it are dropped and reported in the overlay. The queue is allocated once at this size; must be >= engine.MaxInputActions.
+	QueueCap int
+}
+
 type StatsOptions struct {
 	// Window is how many recent steps the overlay's percentiles and rate cover; must be > 0.
 	Window int
@@ -103,7 +113,7 @@ func DefaultOptions() Options {
 		Camera: CameraOptions{MinScale: 0.5, MaxScale: 500, StartScale: 20, ZoomStep: 1.15, PickPixels: 4},
 		Draw:   DrawOptions{RingWidth: 1, AntiAlias: true, Filter: ebiten.FilterLinear},
 		Keys: KeyOptions{
-			Overlay: ebiten.KeyF1, Inspector: ebiten.KeyF2,
+			Overlay: ebiten.KeyF1, Inspector: ebiten.KeyF2, Pause: KeyNone,
 		},
 		Mouse: MouseOptions{Pin: ebiten.MouseButtonLeft, Pan: ebiten.MouseButtonRight, WheelZoom: true},
 		Colors: ColorOptions{
@@ -115,6 +125,7 @@ func DefaultOptions() Options {
 			PinnedMarginX: 4, PinnedMarginY: 4, CharWidth: 6, RefreshFrames: 15,
 		},
 		Stats: StatsOptions{Window: 240},
+		Input: InputOptions{QueueCap: 1024},
 	}
 }
 
@@ -154,7 +165,7 @@ func (o Options) Validate() error {
 		name string
 		k    ebiten.Key
 	}{
-		{"Keys.Overlay", o.Keys.Overlay}, {"Keys.Inspector", o.Keys.Inspector},
+		{"Keys.Overlay", o.Keys.Overlay}, {"Keys.Inspector", o.Keys.Inspector}, {"Keys.Pause", o.Keys.Pause},
 	}
 	for i, k := range keys {
 		if k.k == KeyNone {
@@ -187,6 +198,9 @@ func (o Options) Validate() error {
 	if o.Layout.RefreshFrames <= 0 {
 		bad("Layout.RefreshFrames", "> 0", o.Layout.RefreshFrames)
 	}
+	if o.Input.QueueCap < engine.MaxInputActions {
+		bad("Input.QueueCap", fmt.Sprintf(">= engine.MaxInputActions (%d)", engine.MaxInputActions), o.Input.QueueCap)
+	}
 	if o.Stats.Window <= 0 {
 		bad("Stats.Window", "> 0", o.Stats.Window)
 	}
@@ -211,7 +225,7 @@ func (o Options) helpText() string {
 	for _, k := range []struct {
 		k    ebiten.Key
 		what string
-	}{{o.Keys.Overlay, "overlay"}, {o.Keys.Inspector, "inspector"}} {
+	}{{o.Keys.Overlay, "overlay"}, {o.Keys.Inspector, "inspector"}, {o.Keys.Pause, "pause"}} {
 		if k.k != KeyNone {
 			b.WriteString(k.k.String())
 			b.WriteString(" ")

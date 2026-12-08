@@ -891,6 +891,6 @@ After E1, the game's combat slice is the first real test. If combat needs someth
 ## Open questions
 
 - [ ] **Dialogue format:** plain data files, or an existing narrative format such as Ink or Yarn? Decide before the story work.
-- [ ] **Cross-machine determinism:** float32 positions are deterministic on one machine and build. If replays or shared seeds must match across machines, positions need fixed-point maths, which is cheaper to decide now.
+- [x] **Cross-machine determinism:** decided: not required. Float32 positions are deterministic on one machine and build, which is all replays and saves need. Fixed-point positions would be revisited only if they measured faster.
 - [ ] **Chunk size and generation radius** around the player, to be set from the stress scene in E0.
 - [ ] **Debug and optimized build modes:** which checks go in a debug build (space hash, event contents, extra assertions) and how it is selected (build tag vs runtime option)? `Engine.SpaceHash` is the first debug-grade check: separate from `Hash` and called only when a tool asks.

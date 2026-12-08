@@ -1,6 +1,6 @@
 // Command wander shows bodies (500 by default) wandering a walled hexspace arena in the render viewer, mirroring std/hexspace's wander test; F5 or -plain toggles textures, and -help lists the other settings.
 //
-// It is a client of render, in its own module (examples/wander) so that render needs neither std nor any notion of space: render draws sprites through a Camera and hands the world to Painters, and this example supplies its own Painter for a hexspace in the hex*.go files (hex projection, grid, terrain fills and tiles, bodies, which layers show and the keys for all that, with every choice in hexOptions). A square-grid or continuous-space game writes its own Painter the same way. art.go generates the placeholder art.
+// It is a client of render, in its own module (examples/wander) so that render needs neither std nor any notion of space: render draws sprites through a Camera and hands the world to Painters, and this example supplies its own Painter for a hexspace in the hex*.go files (hex projection, grid, terrain fills and tiles, bodies, which layers show and the keys for all that, with every choice in hexOptions). A square-grid or continuous-space game writes its own Painter the same way. art.go loads the art with render.Atlas: two of Kenney's CC0 spritesheets embedded from assets (credited in assets/CREDITS.md).
 package main
 
 import (
@@ -42,7 +42,7 @@ var (
 // Where the example's label sits, in pixels from the left and bottom edges.
 const labelX, labelFromBottom = 4, 20
 
-// texturesKey toggles placeholder art; it is the example's key, outside the viewer's bindings.
+// texturesKey toggles the art against plain fills; it is the example's key, outside the viewer's bindings.
 const texturesKey = ebiten.KeyF5
 
 var (
@@ -109,7 +109,7 @@ func run() error {
 	if *bodies > 0 && *arena == 0 {
 		return errors.New("wander: -arena 0 has no open cells for -bodies")
 	}
-	label = fmt.Sprintf("wander: %d bodies on hexspace  %v textures (placeholder art generated in code)", *bodies, texturesKey)
+	label = fmt.Sprintf("wander: %d bodies on hexspace  %v textures (art: Kenney, CC0)", *bodies, texturesKey)
 	config := hexspace.Config{
 		CellSize: float32(*cellSize), LayerSpacing: float32(*layerSpacing), ChunkSize: int32(*chunkSize),
 		Orientation: hexspace.PointyTop, TicksPerSecond: float32(ebiten.TPS()),
@@ -146,7 +146,11 @@ func run() error {
 	if !ok {
 		return errors.New("wander: the engine's space is not a hexspace")
 	}
-	sc := &scene{art: newArt(), textured: !*plain, blob: make(map[engine.Entity]int, *bodies)}
+	artwork, err := loadArt()
+	if err != nil {
+		return err
+	}
+	sc := &scene{art: artwork, textured: !*plain, look: make(map[engine.Entity]int, *bodies)}
 	setup := rand.New(rand.NewPCG(*seed, 1))
 	a := int32(*arena)
 	for n := 0; n < *bodies; {
@@ -159,7 +163,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		sc.blob[e] = n % blobKinds
+		sc.look[e] = n % len(bodySprites)
 		n++
 	}
 
@@ -183,7 +187,7 @@ func run() error {
 type scene struct {
 	art      art
 	textured bool
-	blob     map[engine.Entity]int
+	look     map[engine.Entity]int // index into bodySprites
 }
 
 func (s *scene) Input(_ *engine.Engine, _ render.Camera, _, _ int, buf []engine.InputAction) []engine.InputAction {
@@ -203,8 +207,7 @@ func (s *scene) bodyImage(e engine.Entity) (*ebiten.Image, image.Rectangle) {
 	if !s.textured {
 		return nil, image.Rectangle{}
 	}
-	k := s.blob[e]
-	return s.art.blobs, image.Rect(k*blobSize, 0, (k+1)*blobSize, blobSize)
+	return s.art.bodies, s.art.bodySrc[s.look[e]]
 }
 
 func (s *scene) terrainTile(t engine.Ref[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
@@ -213,11 +216,11 @@ func (s *scene) terrainTile(t engine.Ref[hexspace.Terrain]) (*ebiten.Image, imag
 	}
 	switch t {
 	case floor:
-		return s.art.floor, image.Rectangle{}
+		return s.art.terrain, s.art.floor
 	case rock:
-		return s.art.rock, image.Rectangle{}
+		return s.art.terrain, s.art.rock
 	case stairs:
-		return s.art.stairs, image.Rectangle{}
+		return s.art.terrain, s.art.stairs
 	}
 	return nil, image.Rectangle{}
 }

@@ -17,6 +17,7 @@ const (
 	wanderArena  = 40
 	wanderWarmup = 600
 	wanderMin    = 2000
+	solidEvery   = 5 // in a scene with solid bodies, every fifth body is solid
 )
 
 const wanderData = `
@@ -29,6 +30,11 @@ solid = true
 policy = "wander"
 body   = { radius = 0.3 }
 steer  = { speed = 1.4 }
+
+[template.solid_wanderer]
+policy = "wander"
+body   = { radius = 0.3, solid = true }
+steer  = { speed = 1.4 }
 `
 
 type wanderScene struct {
@@ -37,6 +43,7 @@ type wanderScene struct {
 	s           *engine.Engine
 	floor, rock engine.Ref[Terrain]
 	bodies      []engine.Entity
+	solid       bool // every solidEvery-th body is solid
 }
 
 func wanderOpen(q, r int32) bool {
@@ -95,23 +102,26 @@ func (w *wanderScene) lookup(tb testing.TB) {
 
 func wanderFS() fstest.MapFS { return fstest.MapFS{"wander.toml": {Data: []byte(wanderData)}} }
 
-func newWander(tb testing.TB, seed uint64) *wanderScene {
+func newWander(tb testing.TB, seed uint64) *wanderScene { return newWanderWith(tb, seed, false) }
+
+func newWanderWith(tb testing.TB, seed uint64, solid bool) *wanderScene {
 	tb.Helper()
-	w := &wanderScene{}
+	w := &wanderScene{solid: solid}
 	return w.load(tb, w.register(tb), seed)
 }
 
 // load builds an engine from r, which w registered, and spawns the wanderers.
 func (w *wanderScene) load(tb testing.TB, r *engine.Registry, seed uint64) *wanderScene {
 	tb.Helper()
-	v := &wanderScene{h: w.h}
+	v := &wanderScene{h: w.h, solid: w.solid}
 	var err error
 	if v.s, err = engine.Load(r, wanderFS(), seed); err != nil {
 		tb.Fatal(err)
 	}
 	v.lookup(tb)
-	tmpl, ok := engine.Lookup[engine.TemplateDef](v.s, "wanderer")
-	if !ok {
+	tmpl, ok1 := engine.Lookup[engine.TemplateDef](v.s, "wanderer")
+	solidTmpl, ok2 := engine.Lookup[engine.TemplateDef](v.s, "solid_wanderer")
+	if !ok1 || !ok2 {
 		tb.Fatal("no wanderer template")
 	}
 	setup := rand.New(rand.NewPCG(seed, 1))
@@ -121,7 +131,11 @@ func (w *wanderScene) load(tb testing.TB, r *engine.Registry, seed uint64) *wand
 			continue
 		}
 		x, y := v.sp.CellCenter(q, r)
-		e, err := engine.Spawn(v.s, tmpl, engine.Point{X: x, Y: y})
+		t := tmpl
+		if v.solid && len(v.bodies)%solidEvery == 0 {
+			t = solidTmpl
+		}
+		e, err := engine.Spawn(v.s, t, engine.Point{X: x, Y: y})
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -163,8 +177,14 @@ func (w *wanderScene) checkClear(tb testing.TB) {
 }
 
 func TestWanderDeterminism(t *testing.T) {
+	for _, solid := range []bool{false, true} {
+		testWanderDeterminism(t, solid)
+	}
+}
+
+func testWanderDeterminism(t *testing.T, solid bool) {
 	run := func(seed uint64) uint64 {
-		w := newWander(t, seed)
+		w := newWanderWith(t, seed, solid)
 		w.step(t, 10_000)
 		w.checkClear(t)
 		var indexed int
@@ -188,20 +208,28 @@ func TestWanderDeterminism(t *testing.T) {
 }
 
 func TestWanderNoAllocPerTick(t *testing.T) {
-	w := newWander(t, 1)
-	w.step(t, wanderWarmup)
-	var err error
-	allocs := testing.AllocsPerRun(200, func() { err = w.s.Step(engine.Input{}) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if allocs != 0 {
-		t.Fatalf("%v allocations per tick in steady state, want 0", allocs)
+	for _, solid := range []bool{false, true} {
+		w := newWanderWith(t, 1, solid)
+		w.step(t, wanderWarmup)
+		var err error
+		allocs := testing.AllocsPerRun(200, func() { err = w.s.Step(engine.Input{}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if allocs != 0 {
+			t.Fatalf("solid %v: %v allocations per tick in steady state, want 0", solid, allocs)
+		}
 	}
 }
 
 func TestWanderSaveResume(t *testing.T) {
-	w := newWander(t, 3)
+	for _, solid := range []bool{false, true} {
+		testWanderSaveResume(t, solid)
+	}
+}
+
+func testWanderSaveResume(t *testing.T, solid bool) {
+	w := newWanderWith(t, 3, solid)
 	w.step(t, 300)
 	var save bytes.Buffer
 	if err := w.s.Save(&save); err != nil {
@@ -330,8 +358,13 @@ func TestWanderNear(t *testing.T) {
 }
 
 // BenchmarkWander reports the tick-time distribution of 500 wandering bodies (report-only).
-func BenchmarkWander(b *testing.B) {
-	w := newWander(b, 1)
+func BenchmarkWander(b *testing.B) { benchWander(b, false) }
+
+// BenchmarkWanderSolid is BenchmarkWander with every fifth body solid (report-only).
+func BenchmarkWanderSolid(b *testing.B) { benchWander(b, true) }
+
+func benchWander(b *testing.B, solid bool) {
+	w := newWanderWith(b, 1, solid)
 	w.step(b, wanderWarmup)
 	n := max(b.N, wanderMin)
 	durs := make([]time.Duration, n)

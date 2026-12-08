@@ -3,6 +3,7 @@ package render
 import (
 	"image"
 	"image/color"
+	"math"
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
 	"github.com/hajimehoshi/ebiten/v2"
@@ -19,13 +20,15 @@ type Sprite struct {
 	// Image, if set, replaces the fill: its Src rectangle (empty means the whole image) is drawn centred on At, stretched over the rectangle if HalfW and HalfH are set, else scaled uniformly so its width spans 2*Radius metres.
 	Image *ebiten.Image
 	Src   image.Rectangle
+	// Angle rotates the rectangle's fill, pick area and outline, and the Image, about At by this many radians from +X towards +Y (clockwise on screen); zero is unrotated. A circle's fill and pick area are unaffected.
+	Angle float32
 	// Tint multiplies Image's colours, premultiplied; the zero value means no tint (a fully transparent sprite is better not yielded).
 	Tint color.RGBA
 }
 
 // Scene is the game's side of the viewer: it maps device input, reads each tick's presentation feed and says what to draw.
 type Scene interface {
-	// Input appends the abstract input for the next tick to buf and returns it; cam and the w by h screen size let it turn the cursor into a world point with cam.ToWorld.
+	// Input appends the abstract input for the next tick to buf and returns it, keeping what buf already holds (input queued while Viewer.Paused, or beyond engine.MaxInputActions a tick); cam and the w by h screen size let it turn the cursor into a world point with cam.ToWorld. It is called every update, paused or not.
 	Input(s *engine.Engine, cam Camera, w, h int, buf []engine.InputAction) []engine.InputAction
 	// Stepped is called after every Step, failed or not, so the game can drain that tick's presentation feed.
 	Stepped(s *engine.Engine)
@@ -83,6 +86,20 @@ func (c Camera) zoomAt(x, y float32, w, h int, factor, lo, hi float32) Camera {
 // isRect reports whether sp is drawn and picked as a rectangle.
 func (sp *Sprite) isRect() bool { return sp.HalfW > 0 && sp.HalfH > 0 }
 
+// sincos returns the sine and cosine of sp's Angle, exactly 0 and 1 when it is unrotated.
+func (sp *Sprite) sincos() (sin, cos float32) {
+	if sp.Angle == 0 {
+		return 0, 1
+	}
+	s, c := math.Sincos(float64(sp.Angle))
+	return float32(s), float32(c)
+}
+
+// rotate turns offset (dx, dy) by the angle whose sine and cosine are sin and cos.
+func rotate(dx, dy, sin, cos float32) (float32, float32) {
+	return dx*cos - dy*sin, dx*sin + dy*cos
+}
+
 // pick returns the index of the sprite whose centre is nearest pixel (x, y) among those with an entity covering it, the topmost (last) on a tie, treating radii and half-extents under minPx pixels as minPx; -1 if none.
 func pick(sprites []Sprite, c Camera, x, y float32, w, h int, minPx float32) int {
 	best, bestD := -1, float32(0)
@@ -97,7 +114,9 @@ func pick(sprites []Sprite, c Camera, x, y float32, w, h int, minPx float32) int
 		var in bool
 		if sp.isRect() {
 			hw, hh := max(sp.HalfW*c.Scale, minPx), max(sp.HalfH*c.Scale, minPx)
-			in = dx >= -hw && dx <= hw && dy >= -hh && dy <= hh
+			sin, cos := sp.sincos()
+			lx, ly := rotate(dx, dy, -sin, cos)
+			in = lx >= -hw && lx <= hw && ly >= -hh && ly <= hh
 		} else {
 			r := max(sp.Radius*c.Scale, minPx)
 			in = d <= r*r

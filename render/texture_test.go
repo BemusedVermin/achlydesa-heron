@@ -37,7 +37,7 @@ func TestAppendQuadWidthSpansDiameter(t *testing.T) {
 	sp := Sprite{At: engine.Point{X: 1, Y: 2}, Radius: 0.5}
 	x, y := cam.ToScreen(sp.At, 200, 100)
 	src := image.Rect(10, 20, 30, 60)
-	vs, is := appendQuad(make([]ebiten.Vertex, 3), nil, src, x, y, sp.Radius*cam.Scale, 0, white)
+	vs, is := appendQuad(make([]ebiten.Vertex, 3), nil, src, x, y, sp.Radius*cam.Scale, 0, 0, 1, white)
 	q := vs[3:]
 	if len(q) != 4 || len(is) != 6 || is[0] != 3 {
 		t.Fatalf("got %d vertices, indices %v", len(q), is)
@@ -64,9 +64,25 @@ func TestSpriteQuadsDoNotAllocate(t *testing.T) {
 		v.quadVs, v.quadIs = v.quadVs[:0], v.quadIs[:0]
 		for i := range v.sprites {
 			src, _ := fitSrc(v.sprites[i].Image.Bounds(), v.sprites[i].Src)
-			v.quadVs, v.quadIs = appendQuad(v.quadVs, v.quadIs, src, 0, 0, 5, 0, white)
+			v.quadVs, v.quadIs = appendQuad(v.quadVs, v.quadIs, src, 0, 0, 5, 0, 0.6, 0.8, white)
 		}
 	}); n != 0 {
 		t.Errorf("sprite quads allocate %v times a frame", n)
+	}
+}
+
+func TestAppendQuadRotated(t *testing.T) {
+	sp := Sprite{Angle: math.Pi / 2}
+	sin, cos := sp.sincos()
+	vs, _ := appendQuad(nil, nil, image.Rect(0, 0, 4, 2), 100, 50, 20, 10, sin, cos, white)
+	// A quarter turn clockwise on screen takes the top-left corner (-20, -10) to (10, -20) and the top-right (20, -10) to (10, 20).
+	if !near(vs[0].DstX, 110) || !near(vs[0].DstY, 30) || !near(vs[1].DstX, 110) || !near(vs[1].DstY, 70) {
+		t.Errorf("rotated corners (%v,%v) (%v,%v), want (110,30) (110,70)", vs[0].DstX, vs[0].DstY, vs[1].DstX, vs[1].DstY)
+	}
+	if !near(vs[3].DstX, 90) || !near(vs[3].DstY, 70) {
+		t.Errorf("bottom-right corner (%v,%v), want (90,70)", vs[3].DstX, vs[3].DstY)
+	}
+	if s, c := (&Sprite{}).sincos(); s != 0 || c != 1 {
+		t.Errorf("unrotated sincos = %v, %v", s, c)
 	}
 }

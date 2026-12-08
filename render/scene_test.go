@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
 	"github.com/hajimehoshi/ebiten/v2"
@@ -123,6 +124,7 @@ func TestOptionsValidate(t *testing.T) {
 		{"pin and pan share a button", func(o *Options) { o.Mouse.Pan = o.Mouse.Pin }, "Mouse.Pan"},
 		{"zero refresh", func(o *Options) { o.Layout.RefreshFrames = 0 }, "Layout.RefreshFrames"},
 		{"zero stats window", func(o *Options) { o.Stats.Window = 0 }, "Stats.Window"},
+		{"queue below a tick's input", func(o *Options) { o.Input.QueueCap = engine.MaxInputActions - 1 }, "Input.QueueCap"},
 	}
 	for _, c := range cases {
 		o := DefaultOptions()
@@ -171,3 +173,89 @@ func (nilScene) Input(_ *engine.Engine, _ Camera, _, _ int, b []engine.InputActi
 func (nilScene) Stepped(*engine.Engine)                        {}
 func (nilScene) Sprites(_ *engine.Engine, b []Sprite) []Sprite { return b }
 func (nilScene) DrawUI(*engine.Engine, *ebiten.Image, Camera)  {}
+
+func TestPickRotatedRect(t *testing.T) {
+	cam := Camera{Scale: 10}
+	const w, h = 200, 200
+	// A 4 by 1 metre bar turned a quarter turn stands upright: 10 px wide, 40 px tall about (100, 100).
+	sprites := []Sprite{{Entity: ent(t, 1), HalfW: 2, HalfH: 0.5, Angle: math.Pi / 2}}
+	if got := pick(sprites, cam, 100, 100+18, w, h, 0); got != 0 {
+		t.Errorf("point along the turned bar not picked")
+	}
+	if got := pick(sprites, cam, 100+18, 100, w, h, 0); got != -1 {
+		t.Errorf("point where the unturned bar would be was picked")
+	}
+	if n := testing.AllocsPerRun(100, func() { pick(sprites, cam, 100, 118, w, h, 0) }); n != 0 {
+		t.Errorf("pick allocates %v times", n)
+	}
+}
+
+// countScene counts calls and returns one queued action per Input.
+type countScene struct{ inputs, stepped int }
+
+func (c *countScene) Input(_ *engine.Engine, _ Camera, _, _ int, b []engine.InputAction) []engine.InputAction {
+	c.inputs++
+	return append(b, engine.InputAction{Value: float32(c.inputs)})
+}
+func (c *countScene) Stepped(*engine.Engine)                        { c.stepped++ }
+func (c *countScene) Sprites(_ *engine.Engine, b []Sprite) []Sprite { return b }
+func (c *countScene) DrawUI(*engine.Engine, *ebiten.Image, Camera)  {}
+
+func TestPauseQueuesInput(t *testing.T) {
+	sim, err := engine.Load(&engine.Registry{}, fstest.MapFS{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := &countScene{}
+	v := &Viewer{Sim: sim, Scene: sc, Options: DefaultOptions(), Paused: true}
+	extra := engine.MaxInputActions + 2
+	for range extra {
+		if err := v.Update(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sim.Tick() != 0 || sc.stepped != 0 || sc.inputs != extra || len(v.actions) != extra {
+		t.Fatalf("paused: tick %d, stepped %d, inputs %d, queued %d", sim.Tick(), sc.stepped, sc.inputs, len(v.actions))
+	}
+	v.Paused = false
+	if err := v.Update(); err != nil {
+		t.Fatal(err)
+	}
+	// The resume tick takes the oldest engine.MaxInputActions; the rest, plus this update's, wait in order.
+	if sim.Tick() != 1 || sc.stepped != 1 || len(v.actions) != 3 || v.actions[0].Value != float32(engine.MaxInputActions+1) {
+		t.Fatalf("resumed: tick %d, stepped %d, queued %v", sim.Tick(), sc.stepped, v.actions)
+	}
+	if err := v.Update(); err != nil {
+		t.Fatal(err)
+	}
+	if sim.Tick() != 2 || len(v.actions) != 0 {
+		t.Fatalf("second tick: tick %d, queued %d", sim.Tick(), len(v.actions))
+	}
+}
+
+func TestPauseQueueCap(t *testing.T) {
+	sim, err := engine.Load(&engine.Registry{}, fstest.MapFS{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := &countScene{}
+	v := &Viewer{Sim: sim, Scene: sc, Options: DefaultOptions(), Paused: true}
+	v.Options.Input.QueueCap = engine.MaxInputActions
+	if err := v.Update(); err != nil {
+		t.Fatal(err)
+	}
+	if n := testing.AllocsPerRun(engine.MaxInputActions-2, func() { _ = v.Update() }); n != 0 {
+		t.Errorf("queuing below the cap allocates %v times an update", n)
+	}
+	for range 5 {
+		if err := v.Update(); err != nil {
+			t.Fatalf("a full queue stopped the viewer: %v", err)
+		}
+	}
+	if len(v.actions) != engine.MaxInputActions || cap(v.queue) != engine.MaxInputActions || !strings.Contains(v.queueErr, "dropped 1 actions") {
+		t.Fatalf("queued %d (cap %d), report %q", len(v.actions), cap(v.queue), v.queueErr)
+	}
+	if v.actions[engine.MaxInputActions-1].Value != engine.MaxInputActions {
+		t.Errorf("the oldest actions should be kept, newest dropped: last kept %v", v.actions[engine.MaxInputActions-1].Value)
+	}
+}

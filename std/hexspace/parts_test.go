@@ -156,6 +156,25 @@ relate   = "resource_of"
 template = "shield"
 relate   = "resource_of"
 
+[template.solid_brawler]
+policy = "brawl"
+body   = { radius = 0.3, solid = true }
+steer  = { speed = 1.4 }
+facing = {}
+hitbox = { radius = 0.3 }
+
+[[template.solid_brawler.child]]
+template = "arm"
+relate   = "resource_of"
+
+[[template.solid_brawler.child]]
+template = "blade"
+relate   = "resource_of"
+
+[[template.solid_brawler.child]]
+template = "shield"
+relate   = "resource_of"
+
 [template.arm]
 hitbox = { x = 0.1, y = 0.3, radius = 0.1 }
 
@@ -177,6 +196,7 @@ type brawl struct {
 	count  int
 	record bool   // fold every hit into sum, by entity String (allocates)
 	sum    uint64 // FNV-1a of every hit in order
+	solid  bool   // every solidEvery-th brawler is solid
 }
 
 func (b *brawl) register(tb testing.TB) *engine.Registry {
@@ -220,9 +240,11 @@ func (b *brawl) register(tb testing.TB) *engine.Registry {
 
 func brawlFS() fstest.MapFS { return fstest.MapFS{"b.toml": {Data: []byte(brawlData)}} }
 
-func newBrawl(tb testing.TB, seed uint64) *brawl {
+func newBrawl(tb testing.TB, seed uint64) *brawl { return newBrawlWith(tb, seed, false) }
+
+func newBrawlWith(tb testing.TB, seed uint64, solid bool) *brawl {
 	tb.Helper()
-	b := &brawl{sum: fnvOffset}
+	b := &brawl{sum: fnvOffset, solid: solid}
 	r := b.register(tb)
 	var err error
 	if b.s, err = engine.Load(r, brawlFS(), seed); err != nil {
@@ -230,6 +252,7 @@ func newBrawl(tb testing.TB, seed uint64) *brawl {
 	}
 	b.sp, _ = From(b.s)
 	tmpl, _ := engine.Lookup[engine.TemplateDef](b.s, "brawler")
+	solidTmpl, _ := engine.Lookup[engine.TemplateDef](b.s, "solid_brawler")
 	setup := rand.New(rand.NewPCG(seed, 1))
 	for len(b.bodies) < wanderBodies {
 		q, r := setup.Int32N(2*wanderArena+1)-wanderArena, setup.Int32N(2*wanderArena+1)-wanderArena
@@ -237,7 +260,11 @@ func newBrawl(tb testing.TB, seed uint64) *brawl {
 			continue
 		}
 		x, y := b.sp.CellCenter(q, r)
-		e, err := engine.Spawn(b.s, tmpl, engine.Point{X: x, Y: y})
+		t := tmpl
+		if solid && len(b.bodies)%solidEvery == 0 {
+			t = solidTmpl
+		}
+		e, err := engine.Spawn(b.s, t, engine.Point{X: x, Y: y})
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -263,7 +290,13 @@ func (b *brawl) hashes(tb testing.TB) [2]uint64 {
 
 // TestBrawlSaveResume despawns some arms (reordering owners' resource lists), saves, and checks a resumed run matches the uninterrupted one in state, space and every hit in order.
 func TestBrawlSaveResume(t *testing.T) {
-	b := newBrawl(t, 3)
+	for _, solid := range []bool{false, true} {
+		testBrawlSaveResume(t, solid)
+	}
+}
+
+func testBrawlSaveResume(t *testing.T, solid bool) {
+	b := newBrawlWith(t, 3, solid)
 	b.step(t, 100)
 	var parts []shapes.Part
 	for _, e := range b.bodies[:60] {
@@ -321,24 +354,31 @@ func TestBrawlSaveResume(t *testing.T) {
 }
 
 func TestBrawlNoAllocPerTick(t *testing.T) {
-	b := newBrawl(t, 1)
-	b.step(t, wanderWarmup)
-	var err error
-	allocs := testing.AllocsPerRun(200, func() { err = b.s.Step(engine.Input{}) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if allocs != 0 {
-		t.Fatalf("%v allocations per tick in steady state, want 0", allocs)
-	}
-	if b.count == 0 {
-		t.Fatal("no swing hit anything")
+	for _, solid := range []bool{false, true} {
+		b := newBrawlWith(t, 1, solid)
+		b.step(t, wanderWarmup)
+		var err error
+		allocs := testing.AllocsPerRun(200, func() { err = b.s.Step(engine.Input{}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if allocs != 0 {
+			t.Fatalf("solid %v: %v allocations per tick in steady state, want 0", solid, allocs)
+		}
+		if b.count == 0 {
+			t.Fatal("no swing hit anything")
+		}
 	}
 }
 
 // BenchmarkBrawl reports the tick time of 500 wandering brawlers, each with three parts and a hit query a tick (report-only).
-func BenchmarkBrawl(b *testing.B) {
-	w := newBrawl(b, 1)
+func BenchmarkBrawl(b *testing.B) { benchBrawl(b, false) }
+
+// BenchmarkBrawlSolid is BenchmarkBrawl with every fifth brawler solid (report-only).
+func BenchmarkBrawlSolid(b *testing.B) { benchBrawl(b, true) }
+
+func benchBrawl(b *testing.B, solid bool) {
+	w := newBrawlWith(b, 1, solid)
 	w.step(b, wanderWarmup)
 	n := max(b.N, wanderMin)
 	durs := make([]time.Duration, n)

@@ -28,37 +28,44 @@ type Viewer struct {
 	Camera Camera
 	// Options holds every tunable choice of the viewer: start from DefaultOptions(); Update returns Options.Validate's error, and Draw draws nothing, while they are invalid. They may be changed between frames.
 	Options Options
+	// Paused stops the simulation: Update keeps handling the camera, inspector and painters and keeps calling Scene.Input, but does not Step or call Stepped. The actions Input returns while paused are queued, not dropped, and from the first update after resuming each Step takes the oldest queued actions, at most engine.MaxInputActions a tick, so orders a game issues while paused take effect, in order, from the first tick after it resumes, and every tick's recorded input is exactly what it stepped. Options.Keys.Pause toggles it; the game may also set it (a Scene holding the *Viewer can read it, e.g. to issue orders only while paused). The queue only grows while paused, by what Input returns.
+	Paused bool
 	// Painters are the game's world drawing, run in order under the sprites; their sprites come before the Scene's.
 	Painters []Painter
 
-	checked   Options
-	optErr    error
-	help      string
-	keys      []ebiten.Key
-	actions   []engine.InputAction
-	sprites   []Sprite
-	timings   []engine.SystemTiming
-	stats     stepStats
-	scratch   inspectScratch
-	pins      pinState
-	triDraw   ebiten.DrawTrianglesOptions
-	quadVs    []ebiten.Vertex
-	quadIs    []uint32
-	quadImg   *ebiten.Image
-	buf       []byte
-	overlay   string
-	inspect   string
-	inspectW  int
-	stepErr   string
-	shown     engine.Entity
-	frames    int
-	w, h      int
-	dragX     int
-	dragY     int
-	clicked   bool
-	dirty     bool
-	noOverlay bool
-	noInspect bool
+	checked     Options
+	optErr      error
+	help        string
+	keys        []ebiten.Key
+	actions     []engine.InputAction
+	sprites     []Sprite
+	timings     []engine.SystemTiming
+	stats       stepStats
+	scratch     inspectScratch
+	pins        pinState
+	triDraw     ebiten.DrawTrianglesOptions
+	shape       vector.Path
+	shapeDraw   vector.DrawPathOptions
+	shapeStroke vector.StrokeOptions
+	quadVs      []ebiten.Vertex
+	quadIs      []uint32
+	quadImg     *ebiten.Image
+	buf         []byte
+	overlay     string
+	inspect     string
+	inspectW    int
+	stepErr     string
+	queueErr    string
+	queue       []engine.InputAction
+	shown       engine.Entity
+	frames      int
+	w, h        int
+	dragX       int
+	dragY       int
+	clicked     bool
+	dirty       bool
+	noOverlay   bool
+	noInspect   bool
 }
 
 // Update handles the viewer's keys and mouse, then runs one simulation tick; a Step error is shown in the overlay and the game keeps running.
@@ -81,10 +88,20 @@ func (v *Viewer) Update() error {
 			return err
 		}
 	}
-	v.actions = v.Scene.Input(v.Sim, v.Camera, v.w, v.h, v.actions[:0])
+	v.actions = v.Scene.Input(v.Sim, v.Camera, v.w, v.h, v.actions)
+	if c := v.Options.Input.QueueCap; len(v.actions) > c {
+		v.queueErr = "input queue full: dropped " + strconv.Itoa(len(v.actions)-c) + " actions past Options.Input.QueueCap " + strconv.Itoa(c) + " at tick " + strconv.FormatUint(v.Sim.Tick(), 10) + "\n"
+		v.actions = v.queue[:copy(v.queue[:c], v.actions)]
+		v.dirty = true
+	}
+	if v.Paused {
+		return nil
+	}
+	n := min(len(v.actions), engine.MaxInputActions)
 	start := time.Now()
-	err := v.Sim.Step(engine.Input{Actions: v.actions})
+	err := v.Sim.Step(engine.Input{Actions: v.actions[:n]})
 	v.stats.add(start, time.Since(start))
+	v.actions = v.actions[:copy(v.actions, v.actions[n:])]
 	if err != nil {
 		v.stepErr = "last step error, tick " + strconv.FormatUint(v.Sim.Tick(), 10) + ": " + err.Error()
 		v.dirty = true
@@ -103,6 +120,10 @@ func (v *Viewer) checkOptions() error {
 		v.help = ""
 		return v.optErr
 	}
+	if c := v.Options.Input.QueueCap; c != cap(v.queue) {
+		v.queue = make([]engine.InputAction, c)
+		v.actions = v.queue[:copy(v.queue, v.actions)]
+	}
 	if v.Options.Stats.Window != v.checked.Stats.Window || len(v.stats.took) == 0 {
 		v.stats.resize(v.Options.Stats.Window)
 	}
@@ -115,7 +136,7 @@ func (v *Viewer) checkOptions() error {
 // checkKeys fails if a painter binds a key outside ebiten's range or one already bound by the Viewer or an earlier painter; it does not allocate unless it fails.
 func (v *Viewer) checkKeys() error {
 	v.keys = v.keys[:0]
-	for _, k := range [...]ebiten.Key{v.Options.Keys.Overlay, v.Options.Keys.Inspector} {
+	for _, k := range [...]ebiten.Key{v.Options.Keys.Overlay, v.Options.Keys.Inspector, v.Options.Keys.Pause} {
 		if k != KeyNone {
 			v.keys = append(v.keys, k)
 		}
@@ -152,6 +173,9 @@ func (v *Viewer) handleInput() {
 		v.noOverlay = !v.noOverlay
 	case keyPressed(o.Keys.Inspector):
 		v.noInspect = !v.noInspect
+	case keyPressed(o.Keys.Pause):
+		v.Paused = !v.Paused
+		v.dirty = true
 	}
 	cx, cy := ebiten.CursorPosition()
 	if pan := o.Mouse.Pan; pan != MouseNone && ebiten.IsMouseButtonPressed(pan) {
@@ -235,9 +259,16 @@ func (v *Viewer) drawSprites(screen *ebiten.Image, w, h int) {
 		}
 		if !ok {
 			v.flushQuads(screen)
-			if sp.isRect() {
+			switch {
+			case sp.isRect() && sp.Angle != 0:
+				v.rectPath(x, y, sp.HalfW*s, sp.HalfH*s, sp)
+				v.shapeDraw.AntiAlias = v.Options.Draw.AntiAlias
+				v.shapeDraw.ColorScale.Reset()
+				v.shapeDraw.ColorScale.ScaleWithColor(sp.Color)
+				vector.FillPath(screen, &v.shape, nil, &v.shapeDraw)
+			case sp.isRect():
 				vector.FillRect(screen, x-sp.HalfW*s, y-sp.HalfH*s, 2*sp.HalfW*s, 2*sp.HalfH*s, sp.Color, v.Options.Draw.AntiAlias)
-			} else {
+			default:
 				vector.FillCircle(screen, x, y, sp.Radius*s, sp.Color, v.Options.Draw.AntiAlias)
 			}
 			continue
@@ -254,7 +285,8 @@ func (v *Viewer) drawSprites(screen *ebiten.Image, w, h int) {
 		if sp.isRect() {
 			hw, hh = sp.HalfW*s, sp.HalfH*s
 		}
-		v.quadVs, v.quadIs = appendQuad(v.quadVs, v.quadIs, src, x, y, hw, hh, tint)
+		sin, cos := sp.sincos()
+		v.quadVs, v.quadIs = appendQuad(v.quadVs, v.quadIs, src, x, y, hw, hh, sin, cos, tint)
 	}
 	v.flushQuads(screen)
 }
@@ -274,16 +306,46 @@ func (v *Viewer) ring(screen *ebiten.Image, i, w, h int, c color.RGBA) {
 	s, minPx, d := v.Camera.Scale, v.Options.Camera.PickPixels, &v.Options.Draw
 	if sp.isRect() {
 		hw, hh := max(sp.HalfW*s, minPx), max(sp.HalfH*s, minPx)
-		vector.StrokeRect(screen, x-hw, y-hh, 2*hw, 2*hh, d.RingWidth, c, d.AntiAlias)
+		if sp.Angle == 0 {
+			vector.StrokeRect(screen, x-hw, y-hh, 2*hw, 2*hh, d.RingWidth, c, d.AntiAlias)
+			return
+		}
+		v.rectPath(x, y, hw, hh, sp)
+		v.shapeStroke.Width = d.RingWidth
+		v.shapeDraw.AntiAlias = d.AntiAlias
+		v.shapeDraw.ColorScale.Reset()
+		v.shapeDraw.ColorScale.ScaleWithColor(c)
+		vector.StrokePath(screen, &v.shape, &v.shapeStroke, &v.shapeDraw)
 		return
 	}
 	vector.StrokeCircle(screen, x, y, max(sp.Radius*s, minPx), d.RingWidth, c, d.AntiAlias)
 }
 
+// rectPath sets v.shape to the closed outline of a 2*hw by 2*hh pixel rectangle centred at screen (x, y), rotated by sp's Angle.
+func (v *Viewer) rectPath(x, y, hw, hh float32, sp *Sprite) {
+	sin, cos := sp.sincos()
+	v.shape.Reset()
+	for i, c := range [4][2]float32{{-hw, -hh}, {hw, -hh}, {hw, hh}, {-hw, hh}} {
+		dx, dy := rotate(c[0], c[1], sin, cos)
+		if i == 0 {
+			v.shape.MoveTo(x+dx, y+dy)
+		} else {
+			v.shape.LineTo(x+dx, y+dy)
+		}
+	}
+	v.shape.Close()
+}
+
 func (v *Viewer) refresh(target engine.Entity) {
 	v.dirty = false
 	v.timings = v.Sim.SystemTimings(v.timings[:0])
-	v.buf = appendOverlay(v.buf[:0], v.Sim.Tick(), v.stats.summary(), v.Sim.Counters(), v.timings)
+	v.buf = v.buf[:0]
+	if v.Paused {
+		v.buf = append(v.buf, "paused, "...)
+		v.buf = strconv.AppendInt(v.buf, int64(len(v.actions)), 10)
+		v.buf = append(v.buf, " input actions queued\n"...)
+	}
+	v.buf = appendOverlay(v.buf, v.Sim.Tick(), v.stats.summary(), v.Sim.Counters(), v.timings)
 	v.buf = append(v.buf, v.help...)
 	for _, p := range v.Painters {
 		v.buf = p.AppendOverlay(v.buf)
@@ -292,6 +354,7 @@ func (v *Viewer) refresh(target engine.Entity) {
 		v.buf = v.buf[:len(v.buf)-1]
 	}
 	v.buf = append(v.buf, '\n')
+	v.buf = append(v.buf, v.queueErr...)
 	v.buf = append(v.buf, v.stepErr...)
 	v.overlay = string(v.buf)
 	v.shown = target
