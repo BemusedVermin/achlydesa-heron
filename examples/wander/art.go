@@ -6,11 +6,11 @@ import (
 	"image"
 	"image/png"
 
-	"github.com/BemusedVermin/achlydesa-heron/render"
+	"github.com/BemusedVermin/achlydesa-heron/render/atlas"
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
-// The art is two of Kenney's CC0 spritesheets, embedded from assets (see assets/CREDITS.md), decoded with image/png and cut up by name with render.Atlas. All terrain comes from one sheet image and all bodies from another, so each draws in one batch.
+// The art is two of Kenney's CC0 spritesheets, embedded from assets (see assets/CREDITS.md), decoded with image/png and cut up by name with atlas.Atlas. All terrain comes from one sheet image and all bodies from another, so each draws in one batch.
 //
 //go:embed assets/*.png assets/*.xml
 var assets embed.FS
@@ -31,7 +31,7 @@ const (
 // tileRaisedSide is how many pixels at the bottom of a terrain sprite are the tile's raised side rather than its top face; the face, the rest of the sprite, is what the hexView stretches over a cell's bounding box (whose size comes from hexspace.Config). Measured from the sheet's alpha (TestArtMeasurements): within each 120 by 140 sprite the opaque pixels run from the top point at row 0 to the bottom point at row 139, full width at rows 35-104, a regular pointy-top hexagon with no side below it, so this pack's tiles are flat and the raised side is 0.
 const tileRaisedSide = 0
 
-// bodySprites names the wanderer looks in the body sheet; bodies cycle through them. Each is a circle filling its square sprite, so its width is the body's diameter, as render.Sprite scales it.
+// bodySprites names the wanderer looks in the body sheet; bodies cycle through them. Each is a circle filling its square sprite, so its width is the body's diameter, as scene.Sprite scales it.
 var bodySprites = [...]string{"blue_body_circle.png", "pink_body_circle.png", "yellow_body_circle.png"}
 
 type art struct {
@@ -55,8 +55,8 @@ func decodeSheet(name string) (image.Image, error) {
 	return img, nil
 }
 
-// loadAtlas builds the render.Atlas for an embedded sheet and its XML, also returning the decoded image.
-func loadAtlas(pngName, xmlName string) (*render.Atlas, image.Image, error) {
+// loadAtlas builds the atlas.Atlas for an embedded sheet and its XML, also returning the decoded image.
+func loadAtlas(pngName, xmlName string) (*atlas.Atlas, image.Image, error) {
 	img, err := decodeSheet(pngName)
 	if err != nil {
 		return nil, nil, err
@@ -66,7 +66,7 @@ func loadAtlas(pngName, xmlName string) (*render.Atlas, image.Image, error) {
 		return nil, nil, err
 	}
 	defer x.Close()
-	a, err := render.LoadTextureAtlasXML(ebiten.NewImageFromImage(img), x)
+	a, err := atlas.LoadTextureAtlasXML(ebiten.NewImageFromImage(img), x)
 	if err != nil {
 		return nil, nil, fmt.Errorf("wander: %s: %w", xmlName, err)
 	}
@@ -74,7 +74,7 @@ func loadAtlas(pngName, xmlName string) (*render.Atlas, image.Image, error) {
 }
 
 // sprite returns the named sprite's rectangle in a, or an error naming the sheet.
-func sprite(a *render.Atlas, sheet, name string) (image.Rectangle, error) {
+func sprite(a *atlas.Atlas, sheet, name string) (image.Rectangle, error) {
 	r, ok := a.Rect(name)
 	if !ok {
 		return r, fmt.Errorf("wander: %s has no sprite %q", sheet, name)
@@ -83,7 +83,7 @@ func sprite(a *render.Atlas, sheet, name string) (image.Rectangle, error) {
 }
 
 // tileFace returns the named terrain sprite's top face: its rectangle less tileRaisedSide at the bottom.
-func tileFace(a *render.Atlas, name string) (image.Rectangle, error) {
+func tileFace(a *atlas.Atlas, name string) (image.Rectangle, error) {
 	r, err := sprite(a, terrainXML, name)
 	if err != nil {
 		return r, err

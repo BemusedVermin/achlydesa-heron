@@ -7,13 +7,16 @@ import (
 	"slices"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
 
 // Quantity is a named derived value, declared in data as [quantity.<name>].
 type Quantity struct{}
 
 // Modifiers is the handle for the modifiers attached to entities.
-type Modifiers struct{ t engine.Table[attached] }
+type Modifiers struct{ t world.Table[attached] }
 
 const (
 	opAdd uint8 = iota
@@ -22,7 +25,7 @@ const (
 )
 
 type modifier struct {
-	quantity engine.Ref[Quantity]
+	quantity core.Reference[Quantity]
 	op       uint8
 	value    float32
 	lo, hi   float32
@@ -127,22 +130,22 @@ func number(m map[string]any, key string) (float32, error) {
 
 // Register registers the [quantity.<name>] definitions and the template key modifier, and returns the handle.
 func Register(r *engine.Registry) (Modifiers, error) {
-	if err := engine.Defs[Quantity](r, "quantity"); err != nil {
+	if _, err := content.Register[Quantity](r.Content(), "quantity"); err != nil {
 		return Modifiers{}, err
 	}
-	t, err := engine.Component[attached](r, "modifier")
+	t, err := world.Component[attached](r.World(), "modifier")
 	return Modifiers{t: t}, err
 }
 
 // Apply returns base passed through every modifier of quantity q attached to the entities: all adds, then all multiplies, then all clamps, each stage by descending priority, ties in entity then attachment order.
-func (m Modifiers) Apply(s *engine.Engine, q engine.Ref[Quantity], base float32, entities []engine.Entity) float32 {
+func (m Modifiers) Apply(w *world.World, q core.Reference[Quantity], base float32, entities []core.Entity) float32 {
 	v := base
 	for op := opAdd; op <= opClamp; op++ {
 		bound := int32(math.MaxInt16) + 1
 		for {
 			next, found := int32(0), false
 			for _, e := range entities {
-				a := m.t.Get(s, e)
+				a := m.t.Get(w, e)
 				if a == nil {
 					continue
 				}
@@ -158,7 +161,7 @@ func (m Modifiers) Apply(s *engine.Engine, q engine.Ref[Quantity], base float32,
 				break
 			}
 			for _, e := range entities {
-				a := m.t.Get(s, e)
+				a := m.t.Get(w, e)
 				if a == nil {
 					continue
 				}

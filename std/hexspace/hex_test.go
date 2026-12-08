@@ -7,6 +7,9 @@ import (
 	"testing/fstest"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 )
 
 var testConfig = Config{CellSize: 1.5, LayerSpacing: 1.5, ChunkSize: 32, Orientation: PointyTop, TicksPerSecond: 60}
@@ -14,7 +17,7 @@ var testConfig = Config{CellSize: 1.5, LayerSpacing: 1.5, ChunkSize: 32, Orienta
 var tg = newGeom(testConfig)
 
 func TestConfigValidate(t *testing.T) {
-	gen := func(*engine.Engine, int32, int32, int32, []engine.Ref[Terrain]) {}
+	gen := func(*content.Definitions, int32, int32, int32, []core.Reference[Terrain]) {}
 	for _, bad := range []func(*Config){
 		func(c *Config) { c.CellSize = 0 },
 		func(c *Config) { c.CellSize = float32(math.Inf(1)) },
@@ -33,8 +36,8 @@ func TestConfigValidate(t *testing.T) {
 	if _, err := Register(&engine.Registry{}, testConfig, nil); err == nil {
 		t.Fatal("Register accepted a nil generator")
 	}
-	if _, err := Cell(MaxCoord+1, 0, 0); err == nil {
-		t.Fatal("Cell accepted q beyond MaxCoord")
+	if _, err := Cell(MaxCoordinate+1, 0, 0); err == nil {
+		t.Fatal("Cell accepted q beyond MaxCoordinate")
 	}
 }
 
@@ -64,8 +67,8 @@ func TestNeighbourCentresAreOneCellApart(t *testing.T) {
 		if got := math.Hypot(float64(x-x0), float64(y-y0)); math.Abs(got-tg.across) > 1e-4 {
 			t.Fatalf("neighbour %v is %.5f m away, want 1.5", d, got)
 		}
-		if hexDist(d[0], d[1]) != 1 {
-			t.Fatalf("hexDist(%v) = %d, want 1", d, hexDist(d[0], d[1]))
+		if hexDistance(d[0], d[1]) != 1 {
+			t.Fatalf("hexDistance(%v) = %d, want 1", d, hexDistance(d[0], d[1]))
 		}
 	}
 }
@@ -108,11 +111,11 @@ func terrainSpace(t *testing.T, extra string) (*Space, *engine.Engine, error) {
 	t.Helper()
 	var r engine.Registry
 	n := testConfig.ChunkSize
-	_, err := Register(&r, testConfig, func(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[Terrain]) {
-		var refs struct{ floor, rock, shaft engine.Ref[Terrain] }
-		refs.floor, _ = engine.Lookup[Terrain](s, "floor")
-		refs.rock, _ = engine.Lookup[Terrain](s, "rock")
-		refs.shaft, _ = engine.Lookup[Terrain](s, "shaft")
+	_, err := Register(&r, testConfig, func(defs *content.Definitions, layer, cq, cr int32, cells []core.Reference[Terrain]) {
+		var refs struct{ floor, rock, shaft core.Reference[Terrain] }
+		refs.floor, _ = content.Lookup[Terrain](defs, "floor")
+		refs.rock, _ = content.Lookup[Terrain](defs, "rock")
+		refs.shaft, _ = content.Lookup[Terrain](defs, "shaft")
 		for i := range cells {
 			q, rr := cq*n+int32(i)%n, cr*n+int32(i)/n
 			switch {
@@ -134,7 +137,7 @@ func terrainSpace(t *testing.T, extra string) (*Space, *engine.Engine, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	sp, ok := From(s)
+	sp, ok := From(s.Space)
 	if !ok {
 		t.Fatal("the engine's space is not a hexspace")
 	}
@@ -172,17 +175,17 @@ func TestNeighborsAndVisible(t *testing.T) {
 	}
 	ax, ay := tg.center(0, 0)
 	bx, by := tg.center(4, 0)
-	if sp.Visible(engine.Point{X: ax, Y: ay}, engine.Point{X: bx, Y: by}) {
+	if sp.Visible(core.Point{X: ax, Y: ay}, core.Point{X: bx, Y: by}) {
 		t.Fatal("saw through the wall at q = 2")
 	}
-	if !sp.Visible(engine.Point{X: ax, Y: ay, Z: 1}, engine.Point{X: bx, Y: by, Z: 1}) {
+	if !sp.Visible(core.Point{X: ax, Y: ay, Z: 1}, core.Point{X: bx, Y: by, Z: 1}) {
 		t.Fatal("layer 1 has no wall, but sight was blocked")
 	}
-	if sp.Visible(engine.Point{X: ax, Y: ay}, engine.Point{X: ax, Y: ay, Z: 1}) {
+	if sp.Visible(core.Point{X: ax, Y: ay}, core.Point{X: ax, Y: ay, Z: 1}) {
 		t.Fatal("saw between layers")
 	}
 	wx, wy := tg.center(2, 0)
-	if !sp.Visible(engine.Point{X: ax, Y: ay}, engine.Point{X: wx, Y: wy}) {
+	if !sp.Visible(core.Point{X: ax, Y: ay}, core.Point{X: wx, Y: wy}) {
 		t.Fatal("the wall itself should be visible")
 	}
 }
@@ -246,29 +249,29 @@ steer = { y = 1.0, speed = 6.0 }
 // TestPlaceAndParts checks that Place applies at the spawning commit, that a bodiless arm follows its owner and that a part with a Body moves on its own.
 func TestPlaceAndParts(t *testing.T) {
 	var r engine.Registry
-	if _, err := Register(&r, testConfig, func(*engine.Engine, int32, int32, int32, []engine.Ref[Terrain]) {}); err != nil {
+	if _, err := Register(&r, testConfig, func(*content.Definitions, int32, int32, int32, []core.Reference[Terrain]) {}); err != nil {
 		t.Fatal(err)
 	}
 	s, err := engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte(partsData)}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp, _ := From(s)
-	walker, _ := engine.Lookup[engine.TemplateDef](s, "walker")
-	start := engine.Point{X: 1, Y: 2, Z: 0.9}
-	w, err := engine.Spawn(s, walker, start)
+	sp, _ := From(s.Space)
+	walker, _ := content.Lookup[templates.TemplateDefinition](s.Content, "walker")
+	start := core.Point{X: 1, Y: 2, Z: 0.9}
+	w, err := s.Templates.Spawn(walker, start)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Step(engine.Input{}); err != nil {
+	if err := s.Step(core.Input{}); err != nil {
 		t.Fatal(err)
 	}
-	if !sp.Position.Has(s, w) {
+	if !sp.Position.Has(s.World, w) {
 		t.Fatal("the walker has no Position after the tick that spawned it")
 	}
-	var arm, drone engine.Entity
-	for e := range engine.Resources(s, w) {
-		if sp.Body.Has(s, e) {
+	var arm, drone core.Entity
+	for e := range s.World.Resources(w) {
+		if sp.Body.Has(s.World, e) {
 			drone = e
 		} else {
 			arm = e
@@ -278,7 +281,7 @@ func TestPlaceAndParts(t *testing.T) {
 		t.Fatal("the walker lacks its arm or drone")
 	}
 	for range 10 {
-		if err := s.Step(engine.Input{}); err != nil {
+		if err := s.Step(core.Input{}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -5,63 +5,78 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"os"
 
-	engine "github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/space"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 )
 
 //go:embed data
 var files embed.FS
 
 func main() {
-	var r engine.Registry
-	if err := errors.Join(engine.UseSpace(&r, func() engine.Space { return &flatSpace{} }), register(&r)); err != nil {
+	if err := run(os.Stdout); err != nil {
 		log.Fatal(err)
 	}
+}
 
+// setup loads the data and spawns the two walkers.
+func setup() (sim *engine.Engine, a, b core.Entity, err error) {
+	var r engine.Registry
+	if err := errors.Join(space.Use(r.Space(), func() core.Space { return &flatSpace{} }), register(&r)); err != nil {
+		return nil, a, b, err
+	}
 	data, err := fs.Sub(files, "data")
 	if err != nil {
-		log.Fatal(err)
+		return nil, a, b, err
 	}
-	sim, err := engine.Load(&r, data, 1)
-	if err != nil {
-		log.Fatal(err)
+	if sim, err = engine.Load(&r, data, 1); err != nil {
+		return nil, a, b, err
 	}
-
-	walker, ok := engine.Lookup[engine.TemplateDef](sim, "walker")
+	walker, ok := content.Lookup[templates.TemplateDefinition](sim.Content, "walker")
 	if !ok {
-		log.Fatal("no walker template")
+		return nil, a, b, errors.New("no walker template")
 	}
-	a, err := engine.Spawn(sim, walker, engine.Point{X: 0})
+	if a, err = sim.Templates.Spawn(walker, core.Point{X: 0}); err != nil {
+		return nil, a, b, err
+	}
+	b, err = sim.Templates.Spawn(walker, core.Point{X: 1})
+	return sim, a, b, err
+}
+
+func run(out io.Writer) error {
+	sim, a, b, err := setup()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	b, err := engine.Spawn(sim, walker, engine.Point{X: 1})
-	if err != nil {
-		log.Fatal(err)
-	}
-	names := map[engine.Entity]string{a: "A", b: "B"}
+	names := map[core.Entity]string{a: "A", b: "B"}
 
 	var hitBuf []Hit
 	var fallBuf []Fell
 	for sim.Tick() < 60*60 {
-		if err := sim.Step(engine.Input{}); err != nil {
-			log.Fatal(err)
+		if err := sim.Step(core.Input{}); err != nil {
+			return err
 		}
 
-		hitBuf = hits.Drain(sim, hitBuf[:0])
+		hitBuf = hits.Drain(sim.Events, hitBuf[:0])
 		for _, h := range hitBuf {
-			fmt.Printf("tick %4d  %s hits %s, %.0f left\n", sim.Tick(), names[h.Attacker], names[h.Victim], h.Left)
+			fmt.Fprintf(out, "tick %4d  %s hits %s, %.0f left\n", sim.Tick(), names[h.Attacker], names[h.Victim], h.Left)
 		}
-		fallBuf = falls.Drain(sim, fallBuf[:0])
+		fallBuf = falls.Drain(sim.Events, fallBuf[:0])
 		for _, f := range fallBuf {
-			fmt.Printf("tick %4d  %s falls\n", sim.Tick(), names[f.Who])
+			fmt.Fprintf(out, "tick %4d  %s falls\n", sim.Tick(), names[f.Who])
 		}
 		if len(fallBuf) > 0 {
-			fmt.Printf("state hash %x\n", sim.Hash())
-			return
+			fmt.Fprintf(out, "state hash %x\n", sim.Hash())
+			return nil
 		}
 	}
-	fmt.Println("nobody fell in a minute")
+	fmt.Fprintln(out, "nobody fell in a minute")
+	return nil
 }

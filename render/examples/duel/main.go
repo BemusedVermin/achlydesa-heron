@@ -8,7 +8,13 @@ import (
 	"log"
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 	"github.com/BemusedVermin/achlydesa-heron/render"
+	"github.com/BemusedVermin/achlydesa-heron/render/clock"
+	"github.com/BemusedVermin/achlydesa-heron/render/options"
+	"github.com/BemusedVermin/achlydesa-heron/render/scene"
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
@@ -41,24 +47,24 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	clock, err := render.Clock()
+	now, err := clock.Clock()
 	if err != nil {
 		return err
 	}
-	sim, err := engine.Load(&r, data, seed, engine.Clock(clock))
+	sim, err := engine.Load(&r, data, seed, engine.Clock(now))
 	if err != nil {
 		return err
 	}
-	walker, ok := engine.Lookup[engine.TemplateDef](sim, "walker")
+	walker, ok := content.Lookup[templates.TemplateDefinition](sim.Content, "walker")
 	if !ok {
 		return errors.New("duel: no walker template")
 	}
 	for i := range pairs {
 		y := float32(i) * rowSpacing
-		if _, err := engine.Spawn(sim, walker, engine.Point{X: 0, Y: y}); err != nil {
+		if _, err := sim.Templates.Spawn(walker, core.Point{X: 0, Y: y}); err != nil {
 			return err
 		}
-		if _, err := engine.Spawn(sim, walker, engine.Point{X: pairGap, Y: y}); err != nil {
+		if _, err := sim.Templates.Spawn(walker, core.Point{X: pairGap, Y: y}); err != nil {
 			return err
 		}
 	}
@@ -67,8 +73,8 @@ func run() error {
 	ebiten.SetWindowTitle("duel")
 	return ebiten.RunGame(&render.Viewer{
 		Sim:     sim,
-		Scene:   &scene{struck: map[engine.Entity]uint64{}},
-		Camera:  render.Camera{X: pairGap / 2, Y: float32(pairs-1) * rowSpacing / 2, Scale: cameraScale},
-		Options: render.DefaultOptions(),
+		Scene:   &duelScene{struck: map[core.Entity]uint64{}},
+		Camera:  scene.Camera{X: pairGap / 2, Y: float32(pairs-1) * rowSpacing / 2, Scale: cameraScale},
+		Options: options.DefaultOptions(),
 	})
 }

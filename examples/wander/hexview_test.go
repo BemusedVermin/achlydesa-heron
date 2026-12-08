@@ -10,7 +10,9 @@ import (
 	"testing/fstest"
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
-	"github.com/BemusedVermin/achlydesa-heron/render"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/render/scene"
 	"github.com/BemusedVermin/achlydesa-heron/std/hexspace"
 	"github.com/hajimehoshi/ebiten/v2"
 )
@@ -91,18 +93,18 @@ func TestAppendHexFan(t *testing.T) {
 	}
 }
 
-func testTerrain(t *testing.T) (*engine.Engine, hexSpace, [3]engine.Ref[hexspace.Terrain]) {
+func testTerrain(t *testing.T) (*engine.Engine, hexSpace, [3]core.Reference[hexspace.Terrain]) {
 	t.Helper()
 	sim, sp, refs, _ := testSpace(t, hexspace.Config{CellSize: 1, LayerSpacing: 1, ChunkSize: 8, Orientation: hexspace.PointyTop, TicksPerSecond: 60})
 	return sim, sp, refs
 }
 
 // testSpace loads an engine with a hexspace laid out by cfg, returning its space instance as the hexView sees it, the terrain refs and the body tables.
-func testSpace(t *testing.T, cfg hexspace.Config) (*engine.Engine, hexSpace, [3]engine.Ref[hexspace.Terrain], *hexBodies) {
+func testSpace(t *testing.T, cfg hexspace.Config) (*engine.Engine, hexSpace, [3]core.Reference[hexspace.Terrain], *hexBodies) {
 	t.Helper()
-	var refs [3]engine.Ref[hexspace.Terrain]
+	var refs [3]core.Reference[hexspace.Terrain]
 	var r engine.Registry
-	h, err := hexspace.Register(&r, cfg, func(_ *engine.Engine, layer, cq, cr int32, cells []engine.Ref[hexspace.Terrain]) {
+	h, err := hexspace.Register(&r, cfg, func(_ *content.Definitions, layer, cq, cr int32, cells []core.Reference[hexspace.Terrain]) {
 		if layer == 0 && cq == 0 && cr == 0 {
 			copy(cells, refs[:])
 		}
@@ -116,17 +118,17 @@ func testSpace(t *testing.T, cfg hexspace.Config) (*engine.Engine, hexSpace, [3]
 		t.Fatal(err)
 	}
 	for i, n := range []string{"floor", "rock", "stairs"} {
-		ref, ok := engine.Lookup[hexspace.Terrain](sim, n)
+		ref, ok := content.Lookup[hexspace.Terrain](sim.Content, n)
 		if !ok {
 			t.Fatalf("no terrain %s", n)
 		}
 		refs[i] = ref
 	}
-	sp, ok := sim.Space().(hexSpace)
+	sp, ok := sim.Space.Instance().(hexSpace)
 	if !ok {
-		t.Fatalf("engine space %T is not a hexSpace", sim.Space())
+		t.Fatalf("engine space %T is not a hexSpace", sim.Space.Instance())
 	}
-	hs, _ := hexspace.From(sim)
+	hs, _ := hexspace.From(sim.Space)
 	hs.GenerateTerrainAt(0, 0, 0)
 	return sim, sp, refs, &hexBodies{Position: h.Position, Body: h.Body}
 }
@@ -137,8 +139,8 @@ func TestTerrainTilesGroupByImage(t *testing.T) {
 	calls := 0
 	v := &hexView{Options: defaultHexOptions()}
 	v.sp = sp
-	cam := render.Camera{X: 4, Y: 3, Scale: 20}
-	v.TerrainTile = func(ref engine.Ref[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
+	cam := scene.Camera{X: 4, Y: 3, Scale: 20}
+	v.TerrainTile = func(ref core.Reference[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
 		calls++
 		switch ref {
 		case refs[0], refs[2]:
@@ -180,8 +182,8 @@ func TestCollectTerrainDoesNotAllocate(t *testing.T) {
 	img := ebiten.NewImage(4, 4)
 	v := &hexView{Options: defaultHexOptions()}
 	v.sp = sp
-	cam := render.Camera{X: 4, Y: 3, Scale: 20}
-	v.TerrainTile = func(ref engine.Ref[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
+	cam := scene.Camera{X: 4, Y: 3, Scale: 20}
+	v.TerrainTile = func(ref core.Reference[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
 		if ref == refs[1] {
 			return img, image.Rectangle{}
 		}
@@ -194,7 +196,7 @@ func TestCollectTerrainDoesNotAllocate(t *testing.T) {
 		t.Errorf("collectTerrain allocates %v times a frame", n)
 	}
 	v.Bodies = bodies
-	var sprites []render.Sprite
+	var sprites []scene.Sprite
 	sprites = v.Sprites(sim, cam, sprites)
 	if n := testing.AllocsPerRun(20, func() { sprites = v.Sprites(sim, cam, sprites[:0]) }); n != 0 {
 		t.Errorf("Sprites allocates %v times a frame", n)
@@ -207,8 +209,8 @@ func TestLayersHook(t *testing.T) {
 	half := color.RGBA{R: 64, G: 64, B: 64, A: 128}
 	v := &hexView{Layer: 1, Options: defaultHexOptions()}
 	v.sp = sp
-	cam := render.Camera{X: 4, Y: 3, Scale: 20}
-	v.TerrainTile = func(ref engine.Ref[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
+	cam := scene.Camera{X: 4, Y: 3, Scale: 20}
+	v.TerrainTile = func(ref core.Reference[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
 		if ref == refs[1] {
 			return img, image.Rectangle{}
 		}

@@ -18,9 +18,9 @@ Four Go modules in one workspace:
 
 | Module | What it is | Depends on |
 |---|---|---|
-| [`engine`](engine) | The core: entities, ECS, scheduler and timing wheel, actions with claims and resources, agents, reactions, saves, introspection | Ark, TOML |
+| [`engine`](engine) | The core, composed of subsystems the `Engine` exposes as fields: `world` (entities, tables, command log), `events`, `actions` (agents, claims, resources, scheduling), `content` (TOML definitions), `templates`, `space`, `rules` (registered game logic), and the shared types in `core` | Ark, TOML |
 | [`std`](std) | Optional parts that need no game: `hexspace` and `gridspace` (two reference spaces), `shapes`, `modifiers` | `engine` |
-| [`render`](render) | A bare viewer: steps a simulation, draws sprites and textures through a camera, with an overlay, timing stats and an entity inspector. It knows no space or map layout; a game draws its own world in a `render.Painter` | `engine`, Ebitengine |
+| [`render`](render) | A bare viewer: steps a simulation, draws sprites and textures through a camera, with an overlay, timing stats and an entity inspector. It knows no space or map layout; a game draws its own world in a `scene.Painter` (`render/scene`; `render/options`, `render/atlas` and `render/clock` hold its options, sprite sheets and clock) | `engine`, Ebitengine |
 | [`examples/wander`](examples/wander) | A client built on all three: 500 bodies wandering on a hex arena. Its hex painter is example code, not a library | `engine`, `std`, `render` |
 
 `render` has one more example, `render/examples/duel`, which needs only the engine and render.
@@ -41,7 +41,7 @@ The modules require each other at `v0.0.0` and are resolved by [`go.work`](go.wo
 cd examples/wander && go run .
 ```
 
-In the viewer, right-drag pans, the wheel zooms, a left click pins an entity in the inspector, and F1 and F2 toggle the overlay and inspector. Every key, colour and threshold is an option; see `render.Options`.
+In the viewer, right-drag pans, the wheel zooms, a left click pins an entity in the inspector, and F1 and F2 toggle the overlay and inspector. Every key, colour and threshold is an option; see `options.Options` in `render/options`.
 
 ## Documentation
 

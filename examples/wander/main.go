@@ -1,6 +1,6 @@
 // Command wander shows bodies (500 by default) wandering a walled hexspace arena in the render viewer, mirroring std/hexspace's wander test; F5 or -plain toggles textures, and -help lists the other settings.
 //
-// It is a client of render, in its own module (examples/wander) so that render needs neither std nor any notion of space: render draws sprites through a Camera and hands the world to Painters, and this example supplies its own Painter for a hexspace in the hex*.go files (hex projection, grid, terrain fills and tiles, bodies, which layers show and the keys for all that, with every choice in hexOptions). A square-grid or continuous-space game writes its own Painter the same way. art.go loads the art with render.Atlas: two of Kenney's CC0 spritesheets embedded from assets (credited in assets/CREDITS.md).
+// It is a client of render, in its own module (examples/wander) so that render needs neither std nor any notion of space: render draws sprites through a Camera and hands the world to Painters, and this example supplies its own Painter for a hexspace in the hex*.go files (hex projection, grid, terrain fills and tiles, bodies, which layers show and the keys for all that, with every choice in hexOptions). A square-grid or continuous-space game writes its own Painter the same way. art.go loads the art with atlas.Atlas: two of Kenney's CC0 spritesheets embedded from assets (credited in assets/CREDITS.md).
 package main
 
 import (
@@ -15,7 +15,15 @@ import (
 	"math/rand/v2"
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 	"github.com/BemusedVermin/achlydesa-heron/render"
+	"github.com/BemusedVermin/achlydesa-heron/render/clock"
+	"github.com/BemusedVermin/achlydesa-heron/render/options"
+	"github.com/BemusedVermin/achlydesa-heron/render/scene"
 	"github.com/BemusedVermin/achlydesa-heron/std/hexspace"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
@@ -48,7 +56,7 @@ const texturesKey = ebiten.KeyF5
 var (
 	label               string
 	handles             hexspace.Handles // registry-wide tables and layout; each engine has its own space instance
-	floor, rock, stairs engine.Ref[hexspace.Terrain]
+	floor, rock, stairs core.Reference[hexspace.Terrain]
 )
 
 func main() {
@@ -74,12 +82,12 @@ func open(q, r int32) bool {
 	return hexDist(q, r) <= int32(*arena) && h%11 != 0
 }
 
-// generate fills one chunk, looking the terrain up in the engine it is generating for.
-func generate(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[hexspace.Terrain]) {
+// generate fills one chunk, looking the terrain up in the definitions it is given.
+func generate(defs *content.Definitions, layer, cq, cr int32, cells []core.Reference[hexspace.Terrain]) {
 	n := handles.Config().ChunkSize
-	floor, _ := engine.Lookup[hexspace.Terrain](s, "floor")
-	rock, _ := engine.Lookup[hexspace.Terrain](s, "rock")
-	stairs, _ := engine.Lookup[hexspace.Terrain](s, "stairs")
+	floor, _ := content.Lookup[hexspace.Terrain](defs, "floor")
+	rock, _ := content.Lookup[hexspace.Terrain](defs, "rock")
+	stairs, _ := content.Lookup[hexspace.Terrain](defs, "stairs")
 	for i := range cells {
 		q, r := cq*n+int32(i)%n, cr*n+int32(i)/n
 		cells[i] = rock
@@ -92,8 +100,8 @@ func generate(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[hexspace
 	}
 }
 
-func wander(c *engine.Ctx, buf []engine.Intent) []engine.Intent {
-	st := handles.Steer.Get(c.Engine, c.Agent)
+func wander(c *rules.Context, buf []actions.Intent) []actions.Intent {
+	st := handles.Steer.Get(c.World, c.Agent)
 	if st != nil && ((st.X == 0 && st.Y == 0) || c.Rand.IntN(120) == 0) {
 		a := c.Rand.Float64() * 2 * math.Pi
 		st.X, st.Y = float32(math.Cos(a)), float32(math.Sin(a))
@@ -119,30 +127,30 @@ func run() error {
 	if handles, err = hexspace.Register(&r, config, generate); err != nil {
 		return err
 	}
-	if err := engine.Policy(&r, "wander", wander); err != nil {
+	if err := rules.Policy(r.Rules(), "wander", wander); err != nil {
 		return err
 	}
 	data, err := fs.Sub(files, "data")
 	if err != nil {
 		return err
 	}
-	clock, err := render.Clock()
+	now, err := clock.Clock()
 	if err != nil {
 		return err
 	}
-	sim, err := engine.Load(&r, data, *seed, engine.Clock(clock))
+	sim, err := engine.Load(&r, data, *seed, engine.Clock(now))
 	if err != nil {
 		return err
 	}
 	var ok1, ok2, ok3 bool
-	floor, ok1 = engine.Lookup[hexspace.Terrain](sim, "floor")
-	rock, ok2 = engine.Lookup[hexspace.Terrain](sim, "rock")
-	stairs, ok3 = engine.Lookup[hexspace.Terrain](sim, "stairs")
-	tmpl, ok4 := engine.Lookup[engine.TemplateDef](sim, "wanderer")
+	floor, ok1 = content.Lookup[hexspace.Terrain](sim.Content, "floor")
+	rock, ok2 = content.Lookup[hexspace.Terrain](sim.Content, "rock")
+	stairs, ok3 = content.Lookup[hexspace.Terrain](sim.Content, "stairs")
+	tmpl, ok4 := content.Lookup[templates.TemplateDefinition](sim.Content, "wanderer")
 	if !ok1 || !ok2 || !ok3 || !ok4 {
 		return errors.New("wander: data is missing floor, rock, stairs or wanderer")
 	}
-	sp, ok := hexspace.From(sim)
+	sp, ok := hexspace.From(sim.Space)
 	if !ok {
 		return errors.New("wander: the engine's space is not a hexspace")
 	}
@@ -150,7 +158,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	sc := &scene{art: artwork, textured: !*plain, look: make(map[engine.Entity]int, *bodies)}
+	sc := &wanderScene{art: artwork, textured: !*plain, look: make(map[core.Entity]int, *bodies)}
 	setup := rand.New(rand.NewPCG(*seed, 1))
 	a := int32(*arena)
 	for n := 0; n < *bodies; {
@@ -159,7 +167,7 @@ func run() error {
 			continue
 		}
 		x, y := sp.CellCenter(q, r)
-		e, err := engine.Spawn(sim, tmpl, engine.Point{X: x, Y: y})
+		e, err := sim.Templates.Spawn(tmpl, core.Point{X: x, Y: y})
 		if err != nil {
 			return err
 		}
@@ -178,39 +186,39 @@ func run() error {
 	return ebiten.RunGame(&render.Viewer{
 		Sim:      sim,
 		Scene:    sc,
-		Camera:   render.Camera{Scale: float32(*scale)},
-		Options:  render.DefaultOptions(),
-		Painters: []render.Painter{hex},
+		Camera:   scene.Camera{Scale: float32(*scale)},
+		Options:  options.DefaultOptions(),
+		Painters: []scene.Painter{hex},
 	})
 }
 
-type scene struct {
+type wanderScene struct {
 	art      art
 	textured bool
-	look     map[engine.Entity]int // index into bodySprites
+	look     map[core.Entity]int // index into bodySprites
 }
 
-func (s *scene) Input(_ *engine.Engine, _ render.Camera, _, _ int, buf []engine.InputAction) []engine.InputAction {
+func (s *wanderScene) Input(_ *engine.Engine, _ scene.Camera, _, _ int, buf []core.InputAction) []core.InputAction {
 	if inpututil.IsKeyJustPressed(texturesKey) {
 		s.textured = !s.textured
 	}
 	return buf
 }
 
-func (s *scene) Stepped(*engine.Engine)                                        {}
-func (s *scene) Sprites(_ *engine.Engine, buf []render.Sprite) []render.Sprite { return buf }
-func (s *scene) DrawUI(_ *engine.Engine, screen *ebiten.Image, _ render.Camera) {
+func (s *wanderScene) Stepped(*engine.Engine)                                      {}
+func (s *wanderScene) Sprites(_ *engine.Engine, buf []scene.Sprite) []scene.Sprite { return buf }
+func (s *wanderScene) DrawUI(_ *engine.Engine, screen *ebiten.Image, _ scene.Camera) {
 	ebitenutil.DebugPrintAt(screen, label, labelX, screen.Bounds().Dy()-labelFromBottom)
 }
 
-func (s *scene) bodyImage(e engine.Entity) (*ebiten.Image, image.Rectangle) {
+func (s *wanderScene) bodyImage(e core.Entity) (*ebiten.Image, image.Rectangle) {
 	if !s.textured {
 		return nil, image.Rectangle{}
 	}
 	return s.art.bodies, s.art.bodySrc[s.look[e]]
 }
 
-func (s *scene) terrainTile(t engine.Ref[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
+func (s *wanderScene) terrainTile(t core.Reference[hexspace.Terrain]) (*ebiten.Image, image.Rectangle) {
 	if !s.textured {
 		return nil, image.Rectangle{}
 	}

@@ -10,6 +10,11 @@ import (
 	"time"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 )
 
 const (
@@ -41,20 +46,20 @@ type wanderScene struct {
 	h           Handles
 	sp          *Space
 	s           *engine.Engine
-	floor, rock engine.Ref[Terrain]
-	bodies      []engine.Entity
+	floor, rock core.Reference[Terrain]
+	bodies      []core.Entity
 	solid       bool // every solidEvery-th body is solid
 }
 
 func wanderOpen(q, r int32) bool {
 	h := uint32(q)*0x9E3779B1 ^ uint32(r)*0x85EBCA77
 	h ^= h >> 15
-	return hexDist(q, r) <= wanderArena && h%11 != 0
+	return hexDistance(q, r) <= wanderArena && h%11 != 0
 }
 
-func wanderGenerate(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[Terrain]) {
-	floor, _ := engine.Lookup[Terrain](s, "floor")
-	rock, _ := engine.Lookup[Terrain](s, "rock")
+func wanderGenerate(defs *content.Definitions, layer, cq, cr int32, cells []core.Reference[Terrain]) {
+	floor, _ := content.Lookup[Terrain](defs, "floor")
+	rock, _ := content.Lookup[Terrain](defs, "rock")
 	for i := range cells {
 		n := testConfig.ChunkSize
 		q, r := cq*n+int32(i)%n, cr*n+int32(i)/n
@@ -72,8 +77,8 @@ func (w *wanderScene) register(tb testing.TB) *engine.Registry {
 	if w.h, err = Register(r, testConfig, wanderGenerate); err != nil {
 		tb.Fatal(err)
 	}
-	err = engine.Policy(r, "wander", func(c *engine.Ctx, buf []engine.Intent) []engine.Intent {
-		st := w.h.Steer.Get(c.Engine, c.Agent)
+	err = rules.Policy(r.Rules(), "wander", func(c *rules.Context, buf []actions.Intent) []actions.Intent {
+		st := w.h.Steer.Get(c.World, c.Agent)
 		if st != nil && ((st.X == 0 && st.Y == 0) || c.Rand.IntN(120) == 0) {
 			a := c.Rand.Float64() * 2 * math.Pi
 			st.X, st.Y = float32(math.Cos(a)), float32(math.Sin(a))
@@ -89,13 +94,13 @@ func (w *wanderScene) register(tb testing.TB) *engine.Registry {
 func (w *wanderScene) lookup(tb testing.TB) {
 	tb.Helper()
 	var ok1, ok2 bool
-	w.floor, ok1 = engine.Lookup[Terrain](w.s, "floor")
-	w.rock, ok2 = engine.Lookup[Terrain](w.s, "rock")
+	w.floor, ok1 = content.Lookup[Terrain](w.s.Content, "floor")
+	w.rock, ok2 = content.Lookup[Terrain](w.s.Content, "rock")
 	if !ok1 || !ok2 {
 		tb.Fatal("terrain missing")
 	}
 	var ok bool
-	if w.sp, ok = From(w.s); !ok {
+	if w.sp, ok = From(w.s.Space); !ok {
 		tb.Fatal("the engine's space is not a hexspace")
 	}
 }
@@ -119,8 +124,8 @@ func (w *wanderScene) load(tb testing.TB, r *engine.Registry, seed uint64) *wand
 		tb.Fatal(err)
 	}
 	v.lookup(tb)
-	tmpl, ok1 := engine.Lookup[engine.TemplateDef](v.s, "wanderer")
-	solidTmpl, ok2 := engine.Lookup[engine.TemplateDef](v.s, "solid_wanderer")
+	tmpl, ok1 := content.Lookup[templates.TemplateDefinition](v.s.Content, "wanderer")
+	solidTmpl, ok2 := content.Lookup[templates.TemplateDefinition](v.s.Content, "solid_wanderer")
 	if !ok1 || !ok2 {
 		tb.Fatal("no wanderer template")
 	}
@@ -135,7 +140,7 @@ func (w *wanderScene) load(tb testing.TB, r *engine.Registry, seed uint64) *wand
 		if v.solid && len(v.bodies)%solidEvery == 0 {
 			t = solidTmpl
 		}
-		e, err := engine.Spawn(v.s, t, engine.Point{X: x, Y: y})
+		e, err := v.s.Templates.Spawn(t, core.Point{X: x, Y: y})
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -146,7 +151,7 @@ func (w *wanderScene) load(tb testing.TB, r *engine.Registry, seed uint64) *wand
 
 func (w *wanderScene) hashes(tb testing.TB) [2]uint64 {
 	tb.Helper()
-	sh, ok := w.s.SpaceHash()
+	sh, ok := w.s.Space.Hash()
 	if !ok {
 		tb.Fatal("hexspace has no SpaceHash")
 	}
@@ -156,7 +161,7 @@ func (w *wanderScene) hashes(tb testing.TB) [2]uint64 {
 func (w *wanderScene) step(tb testing.TB, n int) {
 	tb.Helper()
 	for range n {
-		if err := w.s.Step(engine.Input{}); err != nil {
+		if err := w.s.Step(core.Input{}); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -165,7 +170,7 @@ func (w *wanderScene) step(tb testing.TB, n int) {
 func (w *wanderScene) checkClear(tb testing.TB) {
 	tb.Helper()
 	for _, e := range w.bodies {
-		p, b := w.sp.Position.Get(w.s, e), w.sp.Body.Get(w.s, e)
+		p, b := w.sp.Position.Get(w.s.World, e), w.sp.Body.Get(w.s.World, e)
 		if p == nil || b == nil {
 			tb.Fatalf("body %v lost its position or body", e)
 		}
@@ -212,7 +217,7 @@ func TestWanderNoAllocPerTick(t *testing.T) {
 		w := newWanderWith(t, 1, solid)
 		w.step(t, wanderWarmup)
 		var err error
-		allocs := testing.AllocsPerRun(200, func() { err = w.s.Step(engine.Input{}) })
+		allocs := testing.AllocsPerRun(200, func() { err = w.s.Step(core.Input{}) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -248,7 +253,7 @@ func testWanderSaveResume(t *testing.T, solid bool) {
 	if got := v.hashes(t); got != saved {
 		t.Fatalf("resumed hashes %x, saved %x", got, saved)
 	}
-	near := v.sp.Near(engine.Point{}, 1000, nil)
+	near := v.sp.Near(core.Point{}, 1000, nil)
 	if len(near) != wanderBodies {
 		t.Fatalf("after Resume Near finds %d bodies, want %d", len(near), wanderBodies)
 	}
@@ -288,11 +293,11 @@ func TestTwoEnginesIndependent(t *testing.T) {
 func TestForget(t *testing.T) {
 	w := &wanderScene{}
 	r := w.register(t)
-	var victim engine.Entity
-	err := engine.System(r, "test.despawn", engine.Advance, nil, func(s *engine.Engine, _ *rand.Rand) {
+	var victim core.Entity
+	err := rules.System(r.Rules(), "test.despawn", actions.Advance, nil, func(environment *rules.Environment, _ *rand.Rand) {
 		if !victim.IsZero() {
-			engine.Despawn(s, victim)
-			victim = engine.Entity{}
+			environment.World.Despawn(victim)
+			victim = core.Entity{}
 		}
 	})
 	if err != nil {
@@ -307,7 +312,7 @@ func TestForget(t *testing.T) {
 	}
 	victim = e
 	v.step(t, 1)
-	if engine.Alive(v.s, e) {
+	if v.s.World.Alive(e) {
 		t.Fatal("the body survived its despawn")
 	}
 	if slices.Contains(v.sp.Near(p, 1000, nil), e) {
@@ -321,7 +326,7 @@ func TestForget(t *testing.T) {
 func TestWanderNear(t *testing.T) {
 	w := newWander(t, 4)
 	w.step(t, 60)
-	before := make([]engine.Point, len(w.bodies))
+	before := make([]core.Point, len(w.bodies))
 	for i, e := range w.bodies {
 		before[i], _ = w.sp.At(e)
 	}
@@ -336,9 +341,9 @@ func TestWanderNear(t *testing.T) {
 		t.Fatalf("only %d of %d bodies moved more than 0.5 m in a second", moved, wanderBodies)
 	}
 	rng := rand.New(rand.NewPCG(4, 4))
-	var got []engine.Entity
+	var got []core.Entity
 	for range 200 {
-		p := engine.Point{X: rng.Float32()*120 - 60, Y: rng.Float32()*120 - 60}
+		p := core.Point{X: rng.Float32()*120 - 60, Y: rng.Float32()*120 - 60}
 		radius := rng.Float32() * 12
 		got = w.sp.Near(p, radius, got[:0])
 		var want int
@@ -368,7 +373,7 @@ func benchWander(b *testing.B, solid bool) {
 	w.step(b, wanderWarmup)
 	n := max(b.N, wanderMin)
 	durs := make([]time.Duration, n)
-	timings := w.s.SystemTimings(nil)
+	timings := w.s.Probe.Timings(nil)
 	sums := make([]time.Duration, len(timings))
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -377,11 +382,11 @@ func benchWander(b *testing.B, solid bool) {
 			b.StopTimer()
 		}
 		t0 := benchNow()
-		if err := w.s.Step(engine.Input{}); err != nil {
+		if err := w.s.Step(core.Input{}); err != nil {
 			b.Fatal(err)
 		}
 		durs[i] = time.Duration(benchNow() - t0)
-		timings = w.s.SystemTimings(timings[:0])
+		timings = w.s.Probe.Timings(timings[:0])
 		for j, t := range timings {
 			sums[j] += t.Time
 		}
@@ -407,7 +412,7 @@ func TestViewerReadsArePure(t *testing.T) {
 		t.Fatal("TerrainAt of a loaded cell gave no terrain")
 	}
 	for _, c := range [][3]int32{{10_000, 0, 0}, {0, -10_000, 0}, {0, 0, 5}} {
-		if got := w.sp.TerrainAt(c[0], c[1], c[2]); got != (engine.Ref[Terrain]{}) {
+		if got := w.sp.TerrainAt(c[0], c[1], c[2]); got != (core.Reference[Terrain]{}) {
 			t.Fatalf("TerrainAt%v of an unloaded chunk = %v, want zero", c, got)
 		}
 		w.sp.CellCenter(c[0], c[1])

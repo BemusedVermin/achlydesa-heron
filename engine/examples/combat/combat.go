@@ -1,7 +1,12 @@
 package main
 
 import (
-	engine "github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/events"
+	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
+	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
 
 type Integrity struct {
@@ -14,7 +19,7 @@ type Limb struct {
 }
 
 type Duelist struct {
-	Strike engine.Ref[engine.ActionDef] `toml:"strike"`
+	Strike core.Reference[actions.ActionDefinition] `toml:"strike"`
 }
 
 type InReach struct {
@@ -26,115 +31,115 @@ type ArcHit struct {
 	Force float32 `toml:"force"`
 }
 
-type Broken struct{ Part engine.Entity }
+type Broken struct{ Part core.Entity }
 
 type Hit struct {
-	Attacker, Victim engine.Entity
+	Attacker, Victim core.Entity
 	Left             float32
 }
 
-type Fell struct{ Who engine.Entity }
+type Fell struct{ Who core.Entity }
 
 var (
-	integrity engine.Table[Integrity]
-	limbs     engine.Table[Limb]
-	duelists  engine.Table[Duelist]
-	broken    engine.Events[Broken]
-	hits      engine.Feed[Hit]
-	falls     engine.Feed[Fell]
+	integrity world.Table[Integrity]
+	limbs     world.Table[Limb]
+	duelists  world.Table[Duelist]
+	broken    events.Event[Broken]
+	hits      events.Feed[Hit]
+	falls     events.Feed[Fell]
 )
 
 func register(r *engine.Registry) error {
 	var err error
-	if integrity, err = engine.Component[Integrity](r, "integrity"); err != nil {
+	if integrity, err = world.Component[Integrity](r.World(), "integrity"); err != nil {
 		return err
 	}
-	if limbs, err = engine.Component[Limb](r, "limb"); err != nil {
+	if limbs, err = world.Component[Limb](r.World(), "limb"); err != nil {
 		return err
 	}
-	if duelists, err = engine.Component[Duelist](r, "duelist"); err != nil {
+	if duelists, err = world.Component[Duelist](r.World(), "duelist"); err != nil {
 		return err
 	}
-	if broken, err = engine.Event(r, "broken", func(b Broken) engine.Entity { return b.Part }); err != nil {
+	if broken, err = events.Register(r.Events(), "broken", func(b Broken) core.Entity { return b.Part }); err != nil {
 		return err
 	}
-	if hits, err = engine.Presentation[Hit](r); err != nil {
+	if hits, err = events.RegisterFeed[Hit](r.Events()); err != nil {
 		return err
 	}
-	if falls, err = engine.Presentation[Fell](r); err != nil {
+	if falls, err = events.RegisterFeed[Fell](r.Events()); err != nil {
 		return err
 	}
 
-	if err := engine.Check(r, "in_reach", inReach); err != nil {
+	if err := rules.Check(r.Rules(), "in_reach", inReach); err != nil {
 		return err
 	}
-	if err := engine.Claim(r, "free_arm", freeArm); err != nil {
+	if err := rules.Claim(r.Rules(), "free_arm", freeArm); err != nil {
 		return err
 	}
-	if err := engine.Effect(r, "arc_hit", arcHit); err != nil {
+	if err := rules.Effect(r.Rules(), "arc_hit", arcHit); err != nil {
 		return err
 	}
-	if err := engine.Policy(r, "duel", duel); err != nil {
+	if err := rules.Policy(r.Rules(), "duel", duel); err != nil {
 		return err
 	}
-	return engine.On(r, broken, onBroken, 0)
+	return rules.On(r.Rules(), broken, onBroken, 0)
 }
 
-var near []engine.Entity
+var near []core.Entity
 
-func duel(c *engine.Ctx, buf []engine.Intent) []engine.Intent {
-	d := duelists.Get(c.Engine, c.Agent)
-	flat := flatOf(c.Engine)
+func duel(c *rules.Context, buf []actions.Intent) []actions.Intent {
+	d := duelists.Get(c.World, c.Agent)
+	flat := flatOf(c.Environment)
 	at, _ := flat.At(c.Agent)
 	near = flat.Near(at, 5, near[:0])
 	for _, other := range near {
-		if other == c.Agent || !integrity.Has(c.Engine, other) {
+		if other == c.Agent || !integrity.Has(c.World, other) {
 			continue
 		}
 		to, _ := flat.At(other)
-		return append(buf, engine.Intent{Agent: c.Agent, Target: other, Action: d.Strike, Aim: to})
+		return append(buf, actions.Intent{Agent: c.Agent, Target: other, Action: d.Strike, Aim: to})
 	}
 	return buf
 }
 
-func inReach(c *engine.Ctx, p InReach) bool {
-	flat := flatOf(c.Engine)
+func inReach(c *rules.Context, p InReach) bool {
+	flat := flatOf(c.Environment)
 	from, ok1 := flat.At(c.Agent)
 	to, ok2 := flat.At(c.Intent.Target)
 	return ok1 && ok2 && flat.Distance(from, to) <= p.Reach
 }
 
-func freeArm(c *engine.Ctx, _ struct{}, claims *engine.Claims) {
-	for part := range engine.Resources(c.Engine, c.Agent) {
-		l := limbs.Get(c.Engine, part)
-		if l != nil && l.Arm && engine.Free(c.Engine, part) {
+func freeArm(c *rules.Context, _ struct{}, claims *actions.Claims) {
+	for part := range c.World.Resources(c.Agent) {
+		l := limbs.Get(c.World, part)
+		if l != nil && l.Arm && c.Actions.Free(part) {
 			claims.Own = append(claims.Own, part)
 			return
 		}
 	}
 }
 
-func arcHit(c *engine.Ctx, p ArcHit) {
-	flat := flatOf(c.Engine)
+func arcHit(c *rules.Context, p ArcHit) {
+	flat := flatOf(c.Environment)
 	at, _ := flat.At(c.Agent)
 	near = flat.Near(at, p.Reach, near[:0])
 	for _, e := range near {
 		if e == c.Agent {
 			continue
 		}
-		in := integrity.Get(c.Engine, e)
+		in := integrity.Get(c.World, e)
 		if in == nil || !c.Mark(e) {
 			continue
 		}
 		in.Value -= p.Force
-		hits.Present(c.Engine, Hit{Attacker: c.Agent, Victim: e, Left: in.Value})
+		hits.Present(c.Events, Hit{Attacker: c.Agent, Victim: e, Left: in.Value})
 		if in.Value <= 0 {
-			broken.Emit(c.Engine, Broken{Part: e})
+			broken.Emit(c.Events, Broken{Part: e})
 		}
 	}
 }
 
-func onBroken(c *engine.Ctx, b Broken) {
-	engine.Despawn(c.Engine, b.Part)
-	falls.Present(c.Engine, Fell{Who: b.Part})
+func onBroken(c *rules.Context, b Broken) {
+	c.World.Despawn(b.Part)
+	falls.Present(c.Events, Fell{Who: b.Part})
 }

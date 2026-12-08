@@ -6,6 +6,9 @@ import (
 	"testing/fstest"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 )
 
 const quantities = `
@@ -24,21 +27,21 @@ func load(t *testing.T, data string) (Modifiers, *engine.Engine, error) {
 	return m, s, err
 }
 
-func spawn(t *testing.T, s *engine.Engine, names ...string) []engine.Entity {
+func spawn(t *testing.T, s *engine.Engine, names ...string) []core.Entity {
 	t.Helper()
-	var out []engine.Entity
+	var out []core.Entity
 	for _, n := range names {
-		tmpl, ok := engine.Lookup[engine.TemplateDef](s, n)
+		tmpl, ok := content.Lookup[templates.TemplateDefinition](s.Content, n)
 		if !ok {
 			t.Fatalf("no template %q", n)
 		}
-		e, err := engine.Spawn(s, tmpl, engine.Point{})
+		e, err := s.Templates.Spawn(tmpl, core.Point{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		out = append(out, e)
 	}
-	if err := s.Step(engine.Input{}); err != nil {
+	if err := s.Step(core.Input{}); err != nil {
 		t.Fatal(err)
 	}
 	return out
@@ -77,23 +80,23 @@ func TestStageAndPriorityOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ents := spawn(t, s, "host", "armour")
-	dmg, _ := engine.Lookup[Quantity](s, "damage_taken")
-	speed, _ := engine.Lookup[Quantity](s, "speed")
+	entities := spawn(t, s, "host", "armour")
+	dmg, _ := content.Lookup[Quantity](s.Content, "damage_taken")
+	speed, _ := content.Lookup[Quantity](s.Content, "speed")
 
-	if got := m.Apply(s, dmg, 10, ents); got != 40 {
+	if got := m.Apply(s.World, dmg, 10, entities); got != 40 {
 		t.Fatalf("damage_taken = %v, want 40", got)
 	}
-	if got := m.Apply(s, dmg, 20, ents); got != 40 {
+	if got := m.Apply(s.World, dmg, 20, entities); got != 40 {
 		t.Fatalf("damage_taken = %v, want 40", got)
 	}
-	if got := m.Apply(s, dmg, 20, ents[:1]); got != 30 {
+	if got := m.Apply(s.World, dmg, 20, entities[:1]); got != 30 {
 		t.Fatalf("host alone: damage_taken = %v, want 30", got)
 	}
-	if got := m.Apply(s, speed, 1, ents); got != 101 {
+	if got := m.Apply(s.World, speed, 1, entities); got != 101 {
 		t.Fatalf("speed = %v, want 101", got)
 	}
-	if got := m.Apply(s, dmg, 7, nil); got != 7 {
+	if got := m.Apply(s.World, dmg, 7, nil); got != 7 {
 		t.Fatalf("no entities: %v, want 7", got)
 	}
 }
@@ -116,9 +119,9 @@ priority = 2
 	if err != nil {
 		t.Fatal(err)
 	}
-	ents := spawn(t, s, "a")
-	speed, _ := engine.Lookup[Quantity](s, "speed")
-	if got := m.Apply(s, speed, 0, ents); got != 50 {
+	entities := spawn(t, s, "a")
+	speed, _ := content.Lookup[Quantity](s.Content, "speed")
+	if got := m.Apply(s.World, speed, 0, entities); got != 50 {
 		t.Fatalf("max 10 (priority 2) then min 50 (priority 1) gave %v, want 50", got)
 	}
 }

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 )
 
 // Orientation is which way the hexes point; its zero value is invalid, so a Config always states it.
@@ -106,11 +106,11 @@ func (g *geom) center(q, r int32) (x, y float32) {
 	return g.swap(float32(g.across*float64(q)+g.apothem*float64(r)), float32(g.rowStep*float64(r)))
 }
 
-func hexDist(dq, dr int32) int32 {
-	return (abs32(dq) + abs32(dr) + abs32(dq+dr)) / 2
+func hexDistance(dq, dr int32) int32 {
+	return (absolute32(dq) + absolute32(dr) + absolute32(dq+dr)) / 2
 }
 
-func abs32(v int32) int32 {
+func absolute32(v int32) int32 {
 	if v < 0 {
 		return -v
 	}
@@ -147,26 +147,26 @@ func floorDiv(a, n int32) int32 {
 
 // Cells pack q and r in 24 bits each and the layer in 16, so coordinates outside these ranges alias onto others.
 const (
-	MinCoord = -1 << 23
-	MaxCoord = 1<<23 - 1
-	MinLayer = math.MinInt16
-	MaxLayer = math.MaxInt16
+	MinCoordinate = -1 << 23
+	MaxCoordinate = 1<<23 - 1
+	MinLayer      = math.MinInt16
+	MaxLayer      = math.MaxInt16
 )
 
 const mask24 = 1<<24 - 1
 
-func pack(q, r, layer int32) engine.Cell {
-	return engine.Cell(uint64(uint32(q))&mask24 | (uint64(uint32(r))&mask24)<<24 | uint64(uint16(layer))<<48)
+func pack(q, r, layer int32) core.Cell {
+	return core.Cell(uint64(uint32(q))&mask24 | (uint64(uint32(r))&mask24)<<24 | uint64(uint16(layer))<<48)
 }
 
-func unpack(c engine.Cell) (q, r, layer int32) {
+func unpack(c core.Cell) (q, r, layer int32) {
 	q = int32(uint32(c)<<8) >> 8
 	r = int32(uint32(c>>24)<<8) >> 8
 	layer = int32(int16(c >> 48))
 	return q, r, layer
 }
 
-func (g *geom) distance(a, b engine.Point) float32 {
+func (g *geom) distance(a, b core.Point) float32 {
 	dx, dy, dz := float64(a.X-b.X), float64(a.Y-b.Y), float64(a.Z-b.Z)*g.layerGap
 	return float32(math.Sqrt(dx*dx + dy*dy + dz*dz))
 }

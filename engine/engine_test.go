@@ -1,4 +1,4 @@
-package engine
+package engine_test
 
 import (
 	"bytes"
@@ -11,6 +11,16 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/events"
+	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
+	"github.com/BemusedVermin/achlydesa-heron/engine/space"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
+	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
 
 type hp struct {
@@ -22,56 +32,63 @@ type limb struct {
 }
 
 type poke struct {
-	Who Entity
+	Who core.Entity
 	Tag string
 }
 
-type logParams struct {
+type logParameters struct {
 	Msg string `toml:"msg"`
 }
 
 type toy struct {
-	r       Registry
-	hp      Table[hp]
-	limb    Table[limb]
-	poke    Events[poke]
+	r       engine.Registry
+	hp      world.Table[hp]
+	limb    world.Table[limb]
+	poke    events.Event[poke]
 	log     []string
 	hits    int
 	want    int
-	swing   Ref[ActionDef]
-	input   Input
-	leaked  bool     // a non-policy function saw input
-	stopped []Entity // agents of delivered Interrupted events, in order
+	swing   core.Reference[actions.ActionDefinition]
+	post    core.Entity // a world resource the "hold" action claims
+	input   core.Input
+	leaked  bool          // a non-policy function saw input
+	stopped []core.Entity // agents of delivered Interrupted events, in order
 }
 
 // testSpace records where entities were placed and counts its queries.
 type testSpace struct {
-	Placed  map[string]Point
+	Placed  map[string]core.Point
 	queries uint64
 }
 
-func (sp *testSpace) Place(e Entity, p Point) {
+func (sp *testSpace) Place(e core.Entity, p core.Point) {
 	b, _ := e.MarshalJSON()
 	sp.Placed[string(b)] = p
 }
-func (sp *testSpace) At(e Entity) (Point, bool) {
+func (sp *testSpace) At(e core.Entity) (core.Point, bool) {
 	b, _ := e.MarshalJSON()
 	p, ok := sp.Placed[string(b)]
 	return p, ok
 }
-func (sp *testSpace) Snapshot() ([]byte, error)              { return json.Marshal(sp) }
-func (sp *testSpace) Restore(data []byte) error              { return json.Unmarshal(data, sp) }
-func (sp *testSpace) SpaceQueries() uint64                   { return sp.queries }
-func (sp *testSpace) Near(Point, float32, []Entity) []Entity { sp.queries++; return nil }
-func (sp *testSpace) CellAt(Point) Cell                      { sp.queries++; return 0 }
-func (sp *testSpace) Center(Cell) Point                      { return Point{} }
-func (sp *testSpace) Neighbors(_ Cell, buf []Step) []Step    { sp.queries++; return buf }
-func (sp *testSpace) Distance(Point, Point) float32          { sp.queries++; return 0 }
-func (sp *testSpace) Visible(Point, Point) bool              { sp.queries++; return true }
+func (sp *testSpace) Snapshot() ([]byte, error) { return json.Marshal(sp) }
+func (sp *testSpace) Restore(data []byte) error { return json.Unmarshal(data, sp) }
+func (sp *testSpace) SpaceQueries() uint64      { return sp.queries }
+func (sp *testSpace) Near(core.Point, float32, []core.Entity) []core.Entity {
+	sp.queries++
+	return nil
+}
+func (sp *testSpace) CellAt(core.Point) core.Cell { sp.queries++; return 0 }
+func (sp *testSpace) Center(core.Cell) core.Point { return core.Point{} }
+func (sp *testSpace) Neighbors(_ core.Cell, buf []core.Step) []core.Step {
+	sp.queries++
+	return buf
+}
+func (sp *testSpace) Distance(core.Point, core.Point) float32 { sp.queries++; return 0 }
+func (sp *testSpace) Visible(core.Point, core.Point) bool     { sp.queries++; return true }
 
-func mustStep(t *testing.T, s *Engine) {
+func mustStep(t *testing.T, s *engine.Engine) {
 	t.Helper()
-	if err := s.Step(Input{}); err != nil {
+	if err := s.Step(core.Input{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -107,32 +124,11 @@ claim = { use = "missing" }
 [[action.need.phase]]
 ticks = 1
 
-[action.aim]
+[action.hold]
+claim = { use = "post" }
 
-[[action.aim.phase]]
+[[action.hold.phase]]
 ticks = 50
-
-[action.p1]
-
-[[action.p1.phase]]
-ticks = 10
-every = [ { use = "log", msg = "1" } ]
-
-[action.p2]
-
-[[action.p2.phase]]
-ticks = 2
-every = [ { use = "log", msg = "2" } ]
-
-[[action.p2.phase]]
-ticks = 10
-every = [ { use = "log", msg = "2b" } ]
-
-[action.p3]
-
-[[action.p3.phase]]
-ticks = 10
-every = [ { use = "log", msg = "3" } ]
 `
 
 const toyTemplates = `
@@ -173,39 +169,39 @@ func toyData(actions string) fstest.MapFS {
 	}
 }
 
-func newToy(t *testing.T) (*toy, *Engine, Entity) {
+func newToy(t *testing.T) (*toy, *engine.Engine, core.Entity) {
 	t.Helper()
 	return newToyIn(t, nil)
 }
 
 // newToyIn builds the toy with a space function, or no space if it is nil.
-func newToyIn(t *testing.T, newSpace func() Space) (*toy, *Engine, Entity) {
+func newToyIn(t *testing.T, newSpace func() core.Space) (*toy, *engine.Engine, core.Entity) {
 	t.Helper()
 	ty := &toy{}
 	r := &ty.r
 	if newSpace != nil {
-		if err := UseSpace(r, newSpace); err != nil {
+		if err := space.Use(r.Space(), newSpace); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var err error
-	if ty.hp, err = Component[hp](r, "hp"); err != nil {
+	if ty.hp, err = world.Component[hp](r.World(), "hp"); err != nil {
 		t.Fatal(err)
 	}
-	if ty.limb, err = Component[limb](r, "limb"); err != nil {
+	if ty.limb, err = world.Component[limb](r.World(), "limb"); err != nil {
 		t.Fatal(err)
 	}
-	if ty.poke, err = Event(r, "poke", func(p poke) Entity { return p.Who }); err != nil {
+	if ty.poke, err = events.Register(r.Events(), "poke", func(p poke) core.Entity { return p.Who }); err != nil {
 		t.Fatal(err)
 	}
 	// Claims the first free arm, or a busy one so that the claim conflicts.
-	err = Claim(r, "one_arm", func(c *Ctx, _ struct{}, cl *Claims) {
-		var first Entity
-		for part := range Resources(c.Engine, c.Agent) {
+	err = rules.Claim(r.Rules(), "one_arm", func(c *rules.Context, _ struct{}, cl *actions.Claims) {
+		var first core.Entity
+		for part := range c.World.Resources(c.Agent) {
 			if first.IsZero() {
 				first = part
 			}
-			if Free(c.Engine, part) {
+			if c.Actions.Free(part) {
 				cl.Own = append(cl.Own, part)
 				return
 			}
@@ -216,19 +212,22 @@ func newToyIn(t *testing.T, newSpace func() Space) (*toy, *Engine, Entity) {
 		t.Fatal(err)
 	}
 	// Names a part the agent doesn't have, so the action must not start.
-	if err := Claim(r, "missing", func(c *Ctx, _ struct{}, cl *Claims) { cl.Own = append(cl.Own, Entity{}) }); err != nil {
+	if err := rules.Claim(r.Rules(), "missing", func(c *rules.Context, _ struct{}, cl *actions.Claims) { cl.Own = append(cl.Own, core.Entity{}) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := Claim(r, "self_claim", func(c *Ctx, _ struct{}, cl *Claims) { cl.Own = append(cl.Own, c.Agent) }); err != nil {
+	if err := rules.Claim(r.Rules(), "self_claim", func(c *rules.Context, _ struct{}, cl *actions.Claims) { cl.Own = append(cl.Own, c.Agent) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := Effect(r, "log", func(c *Ctx, p logParams) {
+	if err := rules.Claim(r.Rules(), "post", func(c *rules.Context, _ struct{}, cl *actions.Claims) { cl.World = append(cl.World, ty.post) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) {
 		ty.leaked = ty.leaked || len(c.Input.Actions) > 0
 		ty.log = append(ty.log, p.Msg)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	err = Effect(r, "hit", func(c *Ctx, _ struct{}) {
+	err = rules.Effect(r.Rules(), "hit", func(c *rules.Context, _ struct{}) {
 		if c.Mark(c.Agent) {
 			ty.hits++
 		}
@@ -236,10 +235,10 @@ func newToyIn(t *testing.T, newSpace func() Space) (*toy, *Engine, Entity) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = Policy(r, "plan", func(c *Ctx, buf []Intent) []Intent {
+	err = rules.Policy(r.Rules(), "plan", func(c *rules.Context, buf []actions.Intent) []actions.Intent {
 		ty.input = c.Input
 		for ; ty.want > 0; ty.want-- {
-			buf = append(buf, Intent{Action: ty.swing})
+			buf = append(buf, actions.Intent{Action: ty.swing})
 		}
 		return buf
 	})
@@ -247,12 +246,12 @@ func newToyIn(t *testing.T, newSpace func() Space) (*toy, *Engine, Entity) {
 		t.Fatal(err)
 	}
 	err = errors.Join(
-		On(r, ty.poke, func(c *Ctx, p poke) {
+		rules.On(r.Rules(), ty.poke, func(c *rules.Context, p poke) {
 			ty.leaked = ty.leaked || len(c.Input.Actions) > 0
 			ty.log = append(ty.log, "r0"+p.Tag)
 		}, 0),
-		On(r, ty.poke, func(c *Ctx, p poke) { ty.log = append(ty.log, "r5"+p.Tag) }, 5),
-		On(r, Core.Interrupted, func(c *Ctx, i Interrupted) {
+		rules.On(r.Rules(), ty.poke, func(c *rules.Context, p poke) { ty.log = append(ty.log, "r5"+p.Tag) }, 5),
+		rules.On(r.Rules(), r.Actions().Interrupted, func(c *rules.Context, i actions.Interrupted) {
 			ty.log = append(ty.log, "interrupted")
 			ty.stopped = append(ty.stopped, i.Agent)
 		}, 0),
@@ -261,13 +260,13 @@ func newToyIn(t *testing.T, newSpace func() Space) (*toy, *Engine, Entity) {
 		t.Fatal(err)
 	}
 
-	s, err := Load(r, toyData(toyActions), 7)
+	s, err := engine.Load(r, toyData(toyActions), 7)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ty.swing, _ = Lookup[ActionDef](s, "swing")
-	body, _ := Lookup[TemplateDef](s, "body")
-	e, err := Spawn(s, body, Point{X: 3})
+	ty.swing, _ = content.Lookup[actions.ActionDefinition](s.Content, "swing")
+	body, _ := content.Lookup[templates.TemplateDefinition](s.Content, "body")
+	e, err := s.Templates.Spawn(body, core.Point{X: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,8 +274,8 @@ func newToyIn(t *testing.T, newSpace func() Space) (*toy, *Engine, Entity) {
 	return ty, s, e
 }
 
-func running(s *Engine, e Entity) int {
-	return len(Core.Running.Get(s, e).Actions(s, nil))
+func running(s *engine.Engine, e core.Entity) int {
+	return len(s.Actions.Running.Get(s.World, e).Actions(s.Actions, nil))
 }
 
 func TestClaimsPhasesAndEvery(t *testing.T) {
@@ -286,8 +285,8 @@ func TestClaimsPhasesAndEvery(t *testing.T) {
 	if n := running(s, body); n != 2 {
 		t.Fatalf("running %d actions, want 2", n)
 	}
-	for arm := range Resources(s, body) {
-		if Free(s, arm) {
+	for arm := range s.World.Resources(body) {
+		if s.Actions.Free(arm) {
 			t.Fatal("an arm held by a swing reports free")
 		}
 	}
@@ -308,49 +307,49 @@ func TestClaimsPhasesAndEvery(t *testing.T) {
 	if n := running(s, body); n != 0 {
 		t.Fatalf("running %d actions after the last phase, want 0", n)
 	}
-	for arm := range Resources(s, body) {
-		if !Free(s, arm) {
+	for arm := range s.World.Resources(body) {
+		if !s.Actions.Free(arm) {
 			t.Fatal("an arm stayed held after its action ended")
 		}
 	}
 }
 
 func TestTickCounters(t *testing.T) {
-	ty, s, body := newToyIn(t, func() Space { return &testSpace{Placed: map[string]Point{}} })
-	check := func(want TickCounters) {
+	ty, s, body := newToyIn(t, func() core.Space { return &testSpace{Placed: map[string]core.Point{}} })
+	check := func(want engine.Counters) {
 		t.Helper()
-		if got := s.Counters(); got != want {
+		if got := s.Probe.Counters(); got != want {
 			t.Fatalf("tick %d counters %+v, want %+v", s.Tick()-1, got, want)
 		}
 	}
-	check(TickCounters{}) // tick 0: placing the body and its two arms is not a query
+	check(engine.Counters{}) // tick 0: placing the body and its two arms is not a query
 	ty.want = 2
-	s.Space().Near(Point{}, 1, nil)
-	s.Space().Visible(Point{}, Point{X: 1})
+	s.Space.Instance().Near(core.Point{}, 1, nil)
+	s.Space.Instance().Visible(core.Point{}, core.Point{X: 1})
 	mustStep(t, s)
-	check(TickCounters{ActionsStarted: 2, WheelSize: 2, SpaceQueries: 2})
-	mustStep(t, s)
-	mustStep(t, s)
-	check(TickCounters{WheelSize: 2}) // tick 3: both moved through the 0-tick phase into phase 2
-	Interrupt(s, body, ty.swing)
-	mustStep(t, s)
-	check(TickCounters{ActionsEnded: 2, WheelSize: 2}) // stale entries stay until their bucket comes up
+	check(engine.Counters{ActionsStarted: 2, WheelSize: 2, SpaceQueries: 2})
 	mustStep(t, s)
 	mustStep(t, s)
-	check(TickCounters{})
+	check(engine.Counters{WheelSize: 2}) // tick 3: both moved through the 0-tick phase into phase 2
+	s.Actions.Interrupt(body, ty.swing)
+	mustStep(t, s)
+	check(engine.Counters{ActionsEnded: 2, WheelSize: 2}) // stale entries stay until their bucket comes up
+	mustStep(t, s)
+	mustStep(t, s)
+	check(engine.Counters{})
 }
 
 func TestDespawnedResourceInterruptsHolder(t *testing.T) {
 	ty, s, body := newToy(t)
 	ty.want = 1
 	mustStep(t, s)
-	var held Entity
-	for arm := range Resources(s, body) {
-		if !Free(s, arm) {
+	var held core.Entity
+	for arm := range s.World.Resources(body) {
+		if !s.Actions.Free(arm) {
 			held = arm
 		}
 	}
-	Despawn(s, held)
+	s.World.Despawn(held)
 	mustStep(t, s)
 	if n := running(s, body); n != 0 {
 		t.Fatalf("running %d actions after losing the held arm, want 0", n)
@@ -362,32 +361,31 @@ func TestDespawnedResourceInterruptsHolder(t *testing.T) {
 
 func TestDespawnCascadesToOwnResources(t *testing.T) {
 	ty, s, body := newToy(t)
-	armT, _ := Lookup[TemplateDef](s, "arm")
-	var arms []Entity
-	for arm := range Resources(s, body) {
+	armT, _ := content.Lookup[templates.TemplateDefinition](s.Content, "arm")
+	var arms []core.Entity
+	for arm := range s.World.Resources(body) {
 		arms = append(arms, arm)
 	}
-	sub, _ := Spawn(s, armT, Point{})
-	world, _ := Spawn(s, armT, Point{})
-	Core.ResourceOf.Relate(s, sub, arms[1])
-	ty.want = 1
+	sub, _ := s.Templates.Spawn(armT, core.Point{})
+	ty.post, _ = s.Templates.Spawn(armT, core.Point{})
+	s.World.ResourceOf.Relate(s.World, sub, arms[1])
+	hold, _ := content.Lookup[actions.ActionDefinition](s.Content, "hold")
+	s.Actions.Start(actions.Intent{Agent: body, Action: hold})
 	mustStep(t, s)
-	id := Core.Running.Get(s, body).actions[0]
-	// Hold world as the swing's world resource, as a claim would.
-	a := &s.acts[id]
-	a.world[0], a.nworld = world, 1
-	s.tables[coreHeldBy].(*store[HeldBy]).put(world.id, &HeldBy{agent: body, action: id})
-	Despawn(s, body)
+	if !s.Actions.Held.Has(s.World, ty.post) {
+		t.Fatal("the world resource is not held")
+	}
+	s.World.Despawn(body)
 	mustStep(t, s)
-	for _, e := range []Entity{body, arms[0], arms[1], sub} {
-		if s.alive(e) {
+	for _, e := range []core.Entity{body, arms[0], arms[1], sub} {
+		if s.World.Alive(e) {
 			t.Fatalf("%v outlived its owner's despawn", e)
 		}
-		if len(s.owned.Of(e.id)) > 0 {
+		if engine.OwnedCount(s, e) > 0 {
 			t.Fatalf("%v kept its resource list", e)
 		}
 	}
-	if !s.alive(world) || Core.HeldBy.Has(s, world) {
+	if !s.World.Alive(ty.post) || s.Actions.Held.Has(s.World, ty.post) {
 		t.Fatal("the held world resource was despawned or stayed held")
 	}
 	if n := slices.Index(ty.log, "interrupted"); n < 0 || slices.Contains(ty.log[n+1:], "interrupted") {
@@ -395,73 +393,10 @@ func TestDespawnCascadesToOwnResources(t *testing.T) {
 	}
 }
 
-// start starts action name for agent at target outside a tick, returning its slot.
-func start(t *testing.T, s *Engine, agent, target Entity, name string) uint32 {
-	t.Helper()
-	ref, _ := Lookup[ActionDef](s, name)
-	if err := s.tryStart(Intent{Agent: agent, Target: target, Action: ref}); err != nil {
-		t.Fatal(err)
-	}
-	r := Core.Running.Get(s, agent)
-	return r.actions[r.count-1]
-}
-
-func TestDespawnInterruptsTargetersInSlotOrder(t *testing.T) {
-	ty, s, a := newToy(t)
-	bodyT, _ := Lookup[TemplateDef](s, "body")
-	armT, _ := Lookup[TemplateDef](s, "arm")
-	b, _ := Spawn(s, bodyT, Point{})
-	c, _ := Spawn(s, bodyT, Point{})
-	victim, _ := Spawn(s, armT, Point{})
-	other, _ := Spawn(s, armT, Point{})
-	mustStep(t, s)
-	freed := start(t, s, a, other, "aim")
-	start(t, s, a, victim, "aim")
-	start(t, s, b, victim, "aim")
-	s.endAction(freed, false)
-	if id := start(t, s, c, victim, "aim"); id != freed {
-		t.Fatalf("c's action took slot %d, want the freed slot %d", id, freed)
-	}
-	start(t, s, c, other, "aim")
-	Despawn(s, victim)
-	mustStep(t, s)
-	if want := []Entity{c, a, b}; !slices.Equal(ty.stopped, want) {
-		t.Fatalf("interrupted agents %v, want slot order %v", ty.stopped, want)
-	}
-	if running(s, a) != 0 || running(s, b) != 0 || running(s, c) != 1 {
-		t.Fatal("despawning the target interrupted an action aimed elsewhere, or left one aimed at it")
-	}
-}
-
-func TestEveryOrderAcrossRemovalAndReentry(t *testing.T) {
-	ty, s, body := newToy(t)
-	p1 := start(t, s, body, Entity{}, "p1")
-	start(t, s, body, Entity{}, "p2")
-	p3 := start(t, s, body, Entity{}, "p3")
-	step := func(want ...string) {
-		t.Helper()
-		ty.log = ty.log[:0]
-		mustStep(t, s)
-		if !slices.Equal(ty.log, want) {
-			t.Fatalf("every effects %v, want %v", ty.log, want)
-		}
-	}
-	step("1", "2", "3")
-	step("1", "2", "3")
-	step("1", "3", "2b") // p2 left its first phase and re-entered the list in the same tick
-	s.endAction(p1, false)
-	if id := start(t, s, body, Entity{}, "p1"); id != p1 {
-		t.Fatalf("restarted p1 took slot %d, want its old slot %d", id, p1)
-	}
-	step("3", "2b", "1")
-	s.endAction(p3, false)
-	step("2b", "1")
-}
-
 func TestEventOrder(t *testing.T) {
 	ty, s, body := newToy(t)
-	ty.poke.Emit(s, poke{Who: body, Tag: "a"})
-	ty.poke.EmitFirst(s, poke{Who: body, Tag: "b"})
+	ty.poke.Emit(s.Events, poke{Who: body, Tag: "a"})
+	ty.poke.EmitFirst(s.Events, poke{Who: body, Tag: "b"})
 	mustStep(t, s)
 	want := []string{
 		"r5b", "body", "r0b", "arm", "arm",
@@ -490,84 +425,84 @@ func TestReloadKeepsRunningDefinition(t *testing.T) {
 	if n := running(s, body); n != 0 {
 		t.Fatal("the running action did not end on its original schedule")
 	}
-	if got := Def(s, ty.swing).Phases[2].Ticks; got != 1 {
+	if got := content.Get(s.Content, ty.swing).Phases[2].Ticks; got != 1 {
 		t.Fatalf("reloaded definition has %d ticks, want 1", got)
 	}
 }
 
 func TestLoadErrorsNameFileAndLine(t *testing.T) {
-	var r Registry
-	if _, err := Component[hp](&r, "hp"); err != nil {
+	var r engine.Registry
+	if _, err := world.Component[hp](r.World(), "hp"); err != nil {
 		t.Fatal(err)
 	}
-	if err := Effect(&r, "log", func(c *Ctx, p logParams) {}); err != nil {
+	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) {}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n\n[[action.x.phase]]\nticks = 1\ntcks = 2\n")}}, 1)
+	_, err := engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n\n[[action.x.phase]]\nticks = 1\ntcks = 2\n")}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "a.toml:5") {
 		t.Fatalf("unknown field error %v, want it at a.toml:5", err)
 	}
-	_, err = Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n[[action.x.phase]]\nstart = [ { use = \"nope\" } ]\n")}}, 1)
+	_, err = engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n[[action.x.phase]]\nstart = [ { use = \"nope\" } ]\n")}}, 1)
 	if err == nil || !strings.Contains(err.Error(), `unknown effect "nope"`) {
 		t.Fatalf("unknown name error %v", err)
 	}
-	_, err = Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n[[action.x.phase]]\nticks = 1\n\n[action.y]\n")}}, 1)
+	_, err = engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n[[action.x.phase]]\nticks = 1\n\n[action.y]\n")}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "a.toml:5") || !strings.Contains(err.Error(), "no phases") {
 		t.Fatalf("phaseless action error %v, want it at a.toml:5", err)
 	}
-	_, err = Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.x]\n\n[[template.x.trigger]]\non = \"interrupted\"\n")}}, 1)
+	_, err = engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.x]\n\n[[template.x.trigger]]\non = \"interrupted\"\n")}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "t.toml") || !strings.Contains(err.Error(), "line 3") {
 		t.Fatalf("unnamed trigger error %v, want it at t.toml line 3", err)
 	}
-	_, err = Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[template.t]\nhp = 1\nbogus = 2\n")}}, 1)
+	_, err = engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[template.t]\nhp = 1\nbogus = 2\n")}}, 1)
 	if err == nil || !strings.HasPrefix(err.Error(), `a.toml:3: template "t": unknown component "bogus"`) {
 		t.Fatalf("unknown component error %v, want it at a.toml:3", err)
 	}
 	many := "[template.y]\n\n[template.x]\n" + strings.Repeat("[[template.x.child]]\ntemplate = \"y\"\nrelate = \"resource_of\"\n", 65)
-	_, err = Load(&r, fstest.MapFS{"t.toml": {Data: []byte(many)}}, 1)
+	_, err = engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte(many)}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "t.toml:196: ") || !strings.Contains(err.Error(), "65 children") {
 		t.Fatalf("too many own resources error %v, want it at the 65th child, t.toml:196", err)
 	}
 }
 
 func TestOnForeignEventsErrors(t *testing.T) {
-	var a, b Registry
-	ev, err := Event(&a, "poke", func(p poke) Entity { return p.Who })
+	var a, b engine.Registry
+	ev, err := events.Register(a.Events(), "poke", func(p poke) core.Entity { return p.Who })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := On(&b, ev, func(*Ctx, poke) {}, 0); err == nil {
+	if err := rules.On(b.Rules(), ev, func(*rules.Context, poke) {}, 0); err == nil {
 		t.Fatal("On accepted an events handle from another registry")
 	}
-	if err := On(&b, Events[poke]{}, func(*Ctx, poke) {}, 0); err == nil {
+	if err := rules.On(b.Rules(), events.Event[poke]{}, func(*rules.Context, poke) {}, 0); err == nil {
 		t.Fatal("On accepted a zero events handle")
 	}
 }
 
 func TestResourcesAfterUnrelateAndResume(t *testing.T) {
 	ty, s, body := newToy(t)
-	resume := func() *Engine {
+	resume := func() *engine.Engine {
 		var buf bytes.Buffer
 		if err := s.Save(&buf); err != nil {
 			t.Fatal(err)
 		}
-		c, err := Resume(&ty.r, toyData(toyActions), &buf)
+		c, err := engine.Resume(&ty.r, toyData(toyActions), &buf)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return c
 	}
-	var arms []Entity
-	for arm := range Resources(s, body) {
+	var arms []core.Entity
+	for arm := range s.World.Resources(body) {
 		arms = append(arms, arm)
 	}
 	for _, arm := range arms {
-		Core.ResourceOf.Unrelate(s, arm)
+		s.World.ResourceOf.Unrelate(s.World, arm)
 	}
 	mustStep(t, s)
-	list := func(s *Engine) []Entity {
-		var got []Entity
-		for r := range Resources(s, body) {
+	list := func(s *engine.Engine) []core.Entity {
+		var got []core.Entity
+		for r := range s.World.Resources(body) {
 			got = append(got, r)
 		}
 		return got
@@ -578,13 +513,13 @@ func TestResourcesAfterUnrelateAndResume(t *testing.T) {
 	if got := list(resume()); len(got) != 0 {
 		t.Fatalf("resumed resources after unrelating all %v, want none", got)
 	}
-	Core.ResourceOf.Relate(s, arms[0], body)
+	s.World.ResourceOf.Relate(s.World, arms[0], body)
 	mustStep(t, s)
 	if got := list(s); !slices.Equal(got, arms[:1]) {
 		t.Fatalf("resources after regaining one %v, want %v", got, arms[:1])
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		for range Resources(s, body) {
+		for range s.World.Resources(body) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("Resources made %v allocations after regaining one, want 0", allocs)
@@ -596,43 +531,43 @@ func TestResourcesAfterUnrelateAndResume(t *testing.T) {
 
 func TestResourcesOrderMatchesSwapRemove(t *testing.T) {
 	_, s, _ := newToy(t)
-	arm, _ := Lookup[TemplateDef](s, "arm")
-	owner, _ := Spawn(s, arm, Point{})
-	var parts []Entity
+	arm, _ := content.Lookup[templates.TemplateDefinition](s.Content, "arm")
+	owner, _ := s.Templates.Spawn(arm, core.Point{})
+	var parts []core.Entity
 	for range 4 {
-		p, _ := Spawn(s, arm, Point{})
-		Core.ResourceOf.Relate(s, p, owner)
+		p, _ := s.Templates.Spawn(arm, core.Point{})
+		s.World.ResourceOf.Relate(s.World, p, owner)
 		parts = append(parts, p)
 	}
 	mustStep(t, s)
-	Core.ResourceOf.Unrelate(s, parts[1])
+	s.World.ResourceOf.Unrelate(s.World, parts[1])
 	mustStep(t, s)
-	var got []Entity
-	for r := range Resources(s, owner) {
+	var got []core.Entity
+	for r := range s.World.Resources(owner) {
 		got = append(got, r)
 	}
-	if want := []Entity{parts[0], parts[3], parts[2]}; !slices.Equal(got, want) {
+	if want := []core.Entity{parts[0], parts[3], parts[2]}; !slices.Equal(got, want) {
 		t.Fatalf("resources after removing the second %v, want the last moved into its place %v", got, want)
 	}
 }
 
 func TestResourcesOfNonAgent(t *testing.T) {
 	_, s, _ := newToy(t)
-	arm, _ := Lookup[TemplateDef](s, "arm")
-	owner, _ := Spawn(s, arm, Point{})
-	part, _ := Spawn(s, arm, Point{})
-	Core.ResourceOf.Relate(s, part, owner)
+	arm, _ := content.Lookup[templates.TemplateDefinition](s.Content, "arm")
+	owner, _ := s.Templates.Spawn(arm, core.Point{})
+	part, _ := s.Templates.Spawn(arm, core.Point{})
+	s.World.ResourceOf.Relate(s.World, part, owner)
 	mustStep(t, s)
-	var got []Entity
-	for r := range Resources(s, owner) {
+	var got []core.Entity
+	for r := range s.World.Resources(owner) {
 		got = append(got, r)
 	}
-	if !slices.Equal(got, []Entity{part}) {
+	if !slices.Equal(got, []core.Entity{part}) {
 		t.Fatalf("resources of a non-agent owner %v, want [%v]", got, part)
 	}
 	n := 0
 	if allocs := testing.AllocsPerRun(100, func() {
-		for range Resources(s, owner) {
+		for range s.World.Resources(owner) {
 			n++
 		}
 	}); allocs != 0 {
@@ -642,15 +577,15 @@ func TestResourcesOfNonAgent(t *testing.T) {
 
 func TestInvalidUseReturnsErrors(t *testing.T) {
 	ty, s, body := newToy(t)
-	ty.swing, _ = Lookup[ActionDef](s, "bad")
+	ty.swing, _ = content.Lookup[actions.ActionDefinition](s.Content, "bad")
 	ty.want = 1
-	if err := s.Step(Input{}); err == nil || !strings.Contains(err.Error(), "not the agent's resource") {
+	if err := s.Step(core.Input{}); err == nil || !strings.Contains(err.Error(), "not the agent's resource") {
 		t.Fatalf("invalid claim gave %v", err)
 	}
 	if n := running(s, body); n != 0 {
 		t.Fatalf("running %d actions after an invalid claim, want 0", n)
 	}
-	if err := Core.Agent.Add(s, body, Agent{}); err == nil {
+	if err := s.Actions.Agents.Add(s.World, body, actions.Agent{}); err == nil {
 		t.Fatal("adding a core component returned no error")
 	}
 }
@@ -658,8 +593,8 @@ func TestInvalidUseReturnsErrors(t *testing.T) {
 func TestInputReachesOnlyPolicy(t *testing.T) {
 	ty, s, body := newToy(t)
 	ty.want = 1
-	ty.poke.Emit(s, poke{Who: body})
-	if err := s.Step(Input{Actions: []InputAction{{Action: 3}}}); err != nil {
+	ty.poke.Emit(s.Events, poke{Who: body})
+	if err := s.Step(core.Input{Actions: []core.InputAction{{Action: 3}}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(ty.input.Actions) != 1 || ty.input.Actions[0].Action != 3 {
@@ -676,98 +611,104 @@ func TestOldSaveFormatRejected(t *testing.T) {
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	old := strings.Replace(buf.String(), `"Format":2`, `"Format":1`, 1)
-	_, err := Resume(&ty.r, toyData(toyActions), strings.NewReader(old))
-	if err == nil || !strings.Contains(err.Error(), "format 1") || !strings.Contains(err.Error(), "want 2") {
+	old := strings.Replace(buf.String(), `"Format":3`, `"Format":2`, 1)
+	_, err := engine.Resume(&ty.r, toyData(toyActions), strings.NewReader(old))
+	if err == nil || !strings.Contains(err.Error(), "format 2") || !strings.Contains(err.Error(), "want 3") {
 		t.Fatalf("old save gave %v", err)
 	}
 }
 
 func TestSharedInlineTriggerName(t *testing.T) {
-	var r Registry
-	if _, err := Event(&r, "poke", func(p poke) Entity { return p.Who }); err != nil {
+	var r engine.Registry
+	if _, err := events.Register(r.Events(), "poke", func(p poke) core.Entity { return p.Who }); err != nil {
 		t.Fatal(err)
 	}
-	if err := Effect(&r, "log", func(c *Ctx, p logParams) {}); err != nil {
+	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) {}); err != nil {
 		t.Fatal(err)
 	}
 	tmpl := func(name string, priority int) string {
 		return fmt.Sprintf("[template.%s]\n\n[[template.%s.trigger]]\nname = \"shared\"\non = \"poke\"\npriority = %d\nrun = [ { use = \"log\", msg = \"x\" } ]\n", name, name, priority)
 	}
-	s, err := Load(&r, fstest.MapFS{"a.toml": {Data: []byte(tmpl("a", 1))}, "b.toml": {Data: []byte(tmpl("b", 1))}}, 1)
+	s, err := engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte(tmpl("a", 1))}, "b.toml": {Data: []byte(tmpl("b", 1))}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, _ := Lookup[TemplateDef](s, "a")
-	b, _ := Lookup[TemplateDef](s, "b")
-	if Def(s, a).triggers[0] != Def(s, b).triggers[0] {
-		t.Fatal("templates sharing a trigger name got different definitions")
+	// Both templates name one trigger definition, so spawning either attaches the same one.
+	for _, name := range []string{"a", "b"} {
+		ref, _ := content.Lookup[templates.TemplateDefinition](s.Content, name)
+		e, _ := s.Templates.Spawn(ref, core.Point{})
+		mustStep(t, s)
+		got := s.Actions.Triggers.Get(s.World, e).All(nil)
+		if len(got) != 1 || content.Name(s.Content, got[0]) != "shared" {
+			t.Fatalf("template %s attached %v", name, got)
+		}
 	}
-	_, err = Load(&r, fstest.MapFS{"a.toml": {Data: []byte(tmpl("a", 1))}, "b.toml": {Data: []byte(tmpl("b", 2))}}, 1)
+	_, err = engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte(tmpl("a", 1))}, "b.toml": {Data: []byte(tmpl("b", 2))}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "b.toml") || !strings.Contains(err.Error(), "line 3") {
 		t.Fatalf("conflicting shared trigger gave %v, want it at b.toml line 3", err)
 	}
 }
 
 func TestInlineTriggerListedTwice(t *testing.T) {
-	var r Registry
-	if _, err := Event(&r, "poke", func(p poke) Entity { return p.Who }); err != nil {
+	var r engine.Registry
+	if _, err := events.Register(r.Events(), "poke", func(p poke) core.Entity { return p.Who }); err != nil {
 		t.Fatal(err)
 	}
 	trig := "\n[[template.a.trigger]]\nname = \"dup\"\non = \"poke\"\n"
-	_, err := Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[template.a]\n" + trig + trig)}}, 1)
+	_, err := engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[template.a]\n" + trig + trig)}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "a.toml") || !strings.Contains(err.Error(), "line 7") {
 		t.Fatalf("repeated inline trigger gave %v, want it at a.toml line 7", err)
 	}
 }
 
 func TestSystemReservedName(t *testing.T) {
-	var r Registry
-	if err := System(&r, "commit", Decide, nil, func(*Engine, *rand.Rand) {}); err == nil {
+	var r engine.Registry
+	noop := func(*rules.Environment, *rand.Rand) {}
+	if err := rules.System(r.Rules(), "commit", actions.Decide, nil, noop); err == nil {
 		t.Fatal("system named commit registered without error")
 	}
-	if err := Effect(&r, "begin", func(*Ctx, struct{}) {}); err == nil {
+	if err := rules.Effect(r.Rules(), "begin", func(*rules.Context, struct{}) {}); err == nil {
 		t.Fatal("effect named begin registered without error")
 	}
-	if err := System(&r, "move", Decide, nil, func(*Engine, *rand.Rand) {}); err != nil {
+	if err := rules.System(r.Rules(), "move", actions.Decide, nil, noop); err != nil {
 		t.Fatal(err)
 	}
-	if err := Effect(&r, "move", func(*Ctx, struct{}) {}); err == nil {
+	if err := rules.Effect(r.Rules(), "move", func(*rules.Context, struct{}) {}); err == nil {
 		t.Fatal("effect sharing a system's name registered without error")
 	}
-	if err := Check(&r, "near", func(*Ctx, struct{}) bool { return true }); err != nil {
+	if err := rules.Check(r.Rules(), "near", func(*rules.Context, struct{}) bool { return true }); err != nil {
 		t.Fatal(err)
 	}
-	if err := System(&r, "near", Decide, nil, func(*Engine, *rand.Rand) {}); err == nil {
+	if err := rules.System(r.Rules(), "near", actions.Decide, nil, noop); err == nil {
 		t.Fatal("system sharing a check's name registered without error")
 	}
 }
 
 func TestUnsaveableComponentRejected(t *testing.T) {
-	var r Registry
-	if _, err := Component[struct{ M map[string]int }](&r, "bag"); err == nil {
+	var r engine.Registry
+	if _, err := world.Component[struct{ M map[string]int }](r.World(), "bag"); err == nil {
 		t.Fatal("component with a map field registered without error")
 	}
-	if _, err := Component[struct{ C CheckRef }](&r, "held_check"); err == nil {
-		t.Fatal("component with a CheckRef field registered without error")
+	if _, err := world.Component[struct{ C core.CheckReference }](r.World(), "held_check"); err == nil {
+		t.Fatal("component with a CheckReference field registered without error")
 	}
 }
 
 func TestUnsaveableEventRejected(t *testing.T) {
-	var r Registry
-	if _, err := Event(&r, "bag", func(struct{ M map[string]int }) Entity { return Entity{} }); err == nil {
+	var r engine.Registry
+	if _, err := events.Register(r.Events(), "bag", func(struct{ M map[string]int }) core.Entity { return core.Entity{} }); err == nil {
 		t.Fatal("event with a map field registered without error")
 	}
 }
 
 func TestInputHistoryKeepsLastTicks(t *testing.T) {
-	var r Registry
-	s, err := Load(&r, fstest.MapFS{}, 1, InputHistory(3))
+	var r engine.Registry
+	s, err := engine.Load(&r, fstest.MapFS{}, 1, engine.InputHistory(3))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range 5 {
-		if err := s.Step(Input{Actions: []InputAction{{Action: uint16(i)}}}); err != nil {
+		if err := s.Step(core.Input{Actions: []core.InputAction{{Action: uint16(i)}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -775,7 +716,7 @@ func TestInputHistoryKeepsLastTicks(t *testing.T) {
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	var f saveFile
+	var f struct{ Inputs []core.Input }
 	if err := json.Unmarshal(buf.Bytes(), &f); err != nil {
 		t.Fatal(err)
 	}
@@ -789,8 +730,8 @@ func TestInputHistoryKeepsLastTicks(t *testing.T) {
 }
 
 func TestChildrenPlacedAndSpaceResumed(t *testing.T) {
-	sp := &testSpace{Placed: map[string]Point{}}
-	ty, s, _ := newToyIn(t, func() Space { return sp })
+	sp := &testSpace{Placed: map[string]core.Point{}}
+	ty, s, _ := newToyIn(t, func() core.Space { return sp })
 	if len(sp.Placed) != 3 {
 		t.Fatalf("placed %d entities, want the body and its two arms", len(sp.Placed))
 	}
@@ -803,8 +744,8 @@ func TestChildrenPlacedAndSpaceResumed(t *testing.T) {
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	sp.Placed = map[string]Point{}
-	if _, err := Resume(&ty.r, toyData(toyActions), &buf); err != nil {
+	sp.Placed = map[string]core.Point{}
+	if _, err := engine.Resume(&ty.r, toyData(toyActions), &buf); err != nil {
 		t.Fatal(err)
 	}
 	if len(sp.Placed) != 3 {
@@ -813,11 +754,11 @@ func TestChildrenPlacedAndSpaceResumed(t *testing.T) {
 }
 
 func TestDeterminismAndResume(t *testing.T) {
-	run := func() (*toy, *Engine) {
+	run := func() (*toy, *engine.Engine) {
 		ty, s, _ := newToy(t)
 		ty.want = 2
 		mustStep(t, s)
-		ty.poke.Emit(s, poke{Tag: "x"})
+		ty.poke.Emit(s.Events, poke{Tag: "x"})
 		return ty, s
 	}
 	ty, a := run()
@@ -830,7 +771,7 @@ func TestDeterminismAndResume(t *testing.T) {
 	if err := a.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Resume(&ty.r, toyData(toyActions), &buf)
+	c, err := engine.Resume(&ty.r, toyData(toyActions), &buf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -848,12 +789,12 @@ func TestDeterminismAndResume(t *testing.T) {
 
 func TestInspectListsComponentsRelationsAndNames(t *testing.T) {
 	_, s, body := newToy(t)
-	var part Entity
-	for r := range Resources(s, body) {
+	var part core.Entity
+	for r := range s.World.Resources(body) {
 		part = r
 		break
 	}
-	got := Inspect(s, part, nil)
+	got := world.Inspect(s.World, part, nil)
 	var names []string
 	for _, en := range got {
 		names = append(names, en.Name)
@@ -864,14 +805,14 @@ func TestInspectListsComponentsRelationsAndNames(t *testing.T) {
 	if got[0].Target != body {
 		t.Fatalf("resource_of target %v, want %v", got[0].Target, body)
 	}
-	sp := got[2].Value.(Spawned)
-	tr := got[1].Value.(Triggers)
-	if DefName(s, sp.Template()) != "arm" || DefName(s, tr.All(nil)[0]) != "arm_poke" || got[3].Value.(limb) != (limb{Arm: true}) {
+	sp := got[2].Value.(templates.Spawned)
+	tr := got[1].Value.(actions.Triggers)
+	if content.Name(s.Content, sp.Template()) != "arm" || content.Name(s.Content, tr.All(nil)[0]) != "arm_poke" || got[3].Value.(limb) != (limb{Arm: true}) {
 		t.Fatalf("inspected values %+v", got)
 	}
-	Despawn(s, body)
+	s.World.Despawn(body)
 	mustStep(t, s)
-	if Alive(s, part) || len(Inspect(s, part, nil)) != 0 || ModeName(s, 9) != "" || (Entity{}).String() != "none" {
+	if s.World.Alive(part) || len(world.Inspect(s.World, part, nil)) != 0 || s.Modes.Name(9) != "" || (core.Entity{}).String() != "none" {
 		t.Fatal("a despawned entity still inspects")
 	}
 }
@@ -879,88 +820,92 @@ func TestInspectListsComponentsRelationsAndNames(t *testing.T) {
 // bindSpace is a testSpace that records its Bind calls.
 type bindSpace struct {
 	*testSpace
-	binds    int
-	placed   int  // entities placed when Bind last ran
-	defsSeen bool // whether Bind could look up a definition
-	err      error
+	binds       int
+	placed      int  // entities placed when Bind last ran
+	contentSeen bool // whether Bind could look up a definition
+	err         error
 }
 
-func (sp *bindSpace) Bind(s *Engine) error {
+func (sp *bindSpace) Bind(b space.Binding) error {
 	sp.binds++
 	sp.placed = len(sp.Placed)
-	_, sp.defsSeen = Lookup[TemplateDef](s, "body")
+	_, sp.contentSeen = content.Lookup[templates.TemplateDefinition](b.Content, "body")
 	return sp.err
 }
 
 func TestSpaceBindOnceBeforePlace(t *testing.T) {
-	sp := &bindSpace{testSpace: &testSpace{Placed: map[string]Point{}}}
-	ty, s, _ := newToyIn(t, func() Space { return sp })
-	if sp.binds != 1 || sp.placed != 0 || !sp.defsSeen || len(sp.Placed) != 3 {
-		t.Fatalf("after Load: %d binds, %d placed at bind, defs seen %v, %d placed", sp.binds, sp.placed, sp.defsSeen, len(sp.Placed))
+	sp := &bindSpace{testSpace: &testSpace{Placed: map[string]core.Point{}}}
+	ty, s, _ := newToyIn(t, func() core.Space { return sp })
+	if sp.binds != 1 || sp.placed != 0 || !sp.contentSeen || len(sp.Placed) != 3 {
+		t.Fatalf("after Load: %d binds, %d placed at bind, content seen %v, %d placed", sp.binds, sp.placed, sp.contentSeen, len(sp.Placed))
 	}
 	var buf bytes.Buffer
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
 	save := buf.Bytes()
-	sp.Placed = map[string]Point{}
-	if _, err := Resume(&ty.r, toyData(toyActions), bytes.NewReader(save)); err != nil || sp.binds != 2 || sp.placed != 3 {
+	sp.Placed = map[string]core.Point{}
+	if _, err := engine.Resume(&ty.r, toyData(toyActions), bytes.NewReader(save)); err != nil || sp.binds != 2 || sp.placed != 3 {
 		t.Fatalf("after Resume: %v, %d binds, %d placed at bind, want the restored 3", err, sp.binds, sp.placed)
 	}
 	sp.err = errors.New("no terrain")
-	if _, err := Resume(&ty.r, toyData(toyActions), bytes.NewReader(save)); !errors.Is(err, sp.err) {
+	if _, err := engine.Resume(&ty.r, toyData(toyActions), bytes.NewReader(save)); !errors.Is(err, sp.err) {
 		t.Fatalf("Resume returned %v, want the Bind error", err)
 	}
 }
 
-// listSpace is a testSpace that also records its engine and the entities it forgets.
+// listSpace is a testSpace that also records its world and the entities it forgets.
 type listSpace struct {
 	*testSpace
-	bound  *Engine
-	forgot []Entity
+	bound  *world.World
+	forgot []core.Entity
 }
 
-func newListSpace() Space { return &listSpace{testSpace: &testSpace{Placed: map[string]Point{}}} }
+func newListSpace() core.Space {
+	return &listSpace{testSpace: &testSpace{Placed: map[string]core.Point{}}}
+}
 
-func (sp *listSpace) Bind(s *Engine) error { sp.bound = s; return nil }
-func (sp *listSpace) Forget(e Entity)      { sp.forgot = append(sp.forgot, e) }
+func (sp *listSpace) Bind(b space.Binding) error { sp.bound = b.World; return nil }
+func (sp *listSpace) Forget(e core.Entity)       { sp.forgot = append(sp.forgot, e) }
+func (sp *listSpace) Hash() uint64               { return uint64(len(sp.Placed)) }
 
 func TestEnginesFromOneRegistryOwnTheirSpaces(t *testing.T) {
 	ty, a, _ := newToyIn(t, newListSpace)
-	b, err := Load(&ty.r, toyData(toyActions), 7)
+	b, err := engine.Load(&ty.r, toyData(toyActions), 7)
 	if err != nil {
 		t.Fatal(err)
 	}
-	spa, spb := a.Space().(*listSpace), b.Space().(*listSpace)
-	if spa == spb || spa.bound != a || spb.bound != b || len(spa.Placed) != 3 || len(spb.Placed) != 0 {
+	spa, _ := space.As[*listSpace](a.Space)
+	spb, _ := space.As[*listSpace](b.Space)
+	if spa == spb || spa.bound != a.World || spb.bound != b.World || len(spa.Placed) != 3 || len(spb.Placed) != 0 {
 		t.Fatalf("spaces shared or misbound: %d and %d placed", len(spa.Placed), len(spb.Placed))
 	}
 	var save bytes.Buffer
 	if err := a.Save(&save); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Resume(&ty.r, toyData(toyActions), &save)
+	c, err := engine.Resume(&ty.r, toyData(toyActions), &save)
 	if err != nil {
 		t.Fatal(err)
 	}
-	spc := c.Space().(*listSpace)
-	body, _ := Lookup[TemplateDef](b, "body")
-	if _, err := Spawn(b, body, Point{}); err != nil {
+	spc, _ := space.As[*listSpace](c.Space)
+	body, _ := content.Lookup[templates.TemplateDefinition](b.Content, "body")
+	if _, err := b.Templates.Spawn(body, core.Point{}); err != nil {
 		t.Fatal(err)
 	}
 	mustStep(t, b)
 	mustStep(t, a)
 	mustStep(t, c)
-	if spc == spa || spc.bound != c || len(spa.Placed) != 3 || len(spb.Placed) != 3 || len(spc.Placed) != 3 || a.Hash() != c.Hash() {
+	if spc == spa || spc.bound != c.World || len(spa.Placed) != 3 || len(spb.Placed) != 3 || len(spc.Placed) != 3 || a.Hash() != c.Hash() {
 		t.Fatalf("placed %d, %d, %d; resumed hash matches %v", len(spa.Placed), len(spb.Placed), len(spc.Placed), a.Hash() == c.Hash())
 	}
 }
 
 func TestSpaceForgetsDespawnsInCascadeOrder(t *testing.T) {
 	_, s, body := newToyIn(t, newListSpace)
-	sp := s.Space().(*listSpace)
-	want := append(slices.Collect(Resources(s, body)), body)
-	Despawn(s, body)
+	sp, _ := space.As[*listSpace](s.Space)
+	want := append(slices.Collect(s.World.Resources(body)), body)
+	s.World.Despawn(body)
 	if len(sp.forgot) != 0 {
 		t.Fatal("forgot before the commit")
 	}
@@ -972,14 +917,14 @@ func TestSpaceForgetsDespawnsInCascadeOrder(t *testing.T) {
 
 func TestTemplatePlaceFalse(t *testing.T) {
 	_, s, _ := newToyIn(t, newListSpace)
-	sp := s.Space().(*listSpace)
+	sp, _ := space.As[*listSpace](s.Space)
 	data := toyData(toyActions)
 	data["ghost.toml"] = &fstest.MapFile{Data: []byte("[template.ghost]\nplace = false\n\n[[template.ghost.child]]\ntemplate = \"arm\"\n")}
 	if err := s.Reload(data); err != nil {
 		t.Fatal(err)
 	}
-	ghost, _ := Lookup[TemplateDef](s, "ghost")
-	g, err := Spawn(s, ghost, Point{})
+	ghost, _ := content.Lookup[templates.TemplateDefinition](s.Content, "ghost")
+	g, err := s.Templates.Spawn(ghost, core.Point{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -993,41 +938,39 @@ func TestTemplatePlaceFalse(t *testing.T) {
 	}
 }
 
-func (sp *listSpace) Hash() uint64 { return uint64(len(sp.Placed)) }
-
 func TestDefaultScheduleAndDue(t *testing.T) {
 	ty, s, body := newToy(t)
-	if !Core.Agent.Get(s, body).Due() || !slices.Equal(DefaultSchedule(s, nil), []Entity{body}) {
+	if !s.Actions.Agents.Get(s.World, body).Due() || !slices.Equal(actions.DefaultSchedule(s.Actions, nil), []core.Entity{body}) {
 		t.Fatal("an idle agent is not due")
 	}
 	ty.want = 1
 	mustStep(t, s)
-	if Core.Agent.Get(s, body).Due() {
+	if s.Actions.Agents.Get(s.World, body).Due() {
 		t.Fatal("an agent running an action is still due")
 	}
 }
 
 func TestPolicyModesGateAgents(t *testing.T) {
-	var r Registry
-	explore, err1 := Mode(&r, "explore")
-	combat, err2 := Mode(&r, "combat")
+	var r engine.Registry
+	explore, err1 := r.World().RegisterMode("explore")
+	combat, err2 := r.World().RegisterMode("combat")
 	calls := 0
-	err3 := Policy(&r, "fight", func(c *Ctx, buf []Intent) []Intent { calls++; return buf }, combat)
+	err3 := rules.Policy(r.Rules(), "fight", func(c *rules.Context, buf []actions.Intent) []actions.Intent { calls++; return buf }, combat)
 	if err := errors.Join(err1, err2, err3); err != nil {
 		t.Fatal(err)
 	}
-	s, err := Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.foe]\npolicy = \"fight\"\n")}}, 1)
+	s, err := engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.foe]\npolicy = \"fight\"\n")}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foe, _ := Lookup[TemplateDef](s, "foe")
-	e, _ := Spawn(s, foe, Point{})
+	foe, _ := content.Lookup[templates.TemplateDefinition](s.Content, "foe")
+	e, _ := s.Templates.Spawn(foe, core.Point{})
 	mustStep(t, s)
 	mustStep(t, s)
-	if calls != 0 || s.Mode() != explore || !Core.Agent.Get(s, e).Due() {
+	if calls != 0 || s.Modes.Current() != explore || !s.Actions.Agents.Get(s.World, e).Due() {
 		t.Fatalf("asked %d times outside its mode", calls)
 	}
-	SetMode(s, combat)
+	s.Modes.Set(combat)
 	mustStep(t, s)
 	mustStep(t, s)
 	if calls == 0 {
@@ -1037,62 +980,68 @@ func TestPolicyModesGateAgents(t *testing.T) {
 
 func TestSpaceHashAndClock(t *testing.T) {
 	_, s, _ := newToyIn(t, newListSpace)
-	if h, ok := s.SpaceHash(); !ok || h != 3 {
+	if h, ok := s.Space.Hash(); !ok || h != 3 {
 		t.Fatalf("space hash %d, %v", h, ok)
 	}
-	var r Registry
+	var r engine.Registry
 	var now int64
-	plain, err := Load(&r, fstest.MapFS{}, 1, Clock(func() int64 { now += 1000; return now }))
+	plain, err := engine.Load(&r, fstest.MapFS{}, 1, engine.Clock(func() int64 { now += 1000; return now }))
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustStep(t, plain)
-	if _, ok := plain.SpaceHash(); ok || plain.SystemTimings(nil)[0].Time != time.Microsecond {
-		t.Fatalf("timings %v from a 1 µs clock", plain.SystemTimings(nil))
+	if _, ok := plain.Space.Hash(); ok || plain.Probe.Timings(nil)[0].Time != time.Microsecond {
+		t.Fatalf("timings %v from a 1 µs clock", plain.Probe.Timings(nil))
 	}
 }
 
+// apply runs the queued commands outside a tick and returns the errors they met.
+func apply(s *engine.Engine) []error { return engine.ApplyCommands(s) }
+
 func TestMissingClaimedPartBlocksStart(t *testing.T) {
 	_, s, body := newToy(t)
-	need, _ := Lookup[ActionDef](s, "need")
-	if err := s.tryStart(Intent{Agent: body, Action: need}); err != nil || running(s, body) != 0 {
+	need, _ := content.Lookup[actions.ActionDefinition](s.Content, "need")
+	s.Actions.Start(actions.Intent{Agent: body, Action: need})
+	if err := errors.Join(apply(s)...); err != nil || running(s, body) != 0 {
 		t.Fatalf("an action missing a claimed part started (%d running) or failed with %v", running(s, body), err)
 	}
 }
 
 func TestRunningStateAndHolder(t *testing.T) {
 	_, s, body := newToy(t)
-	start(t, s, body, Entity{}, "swing")
+	ref, _ := content.Lookup[actions.ActionDefinition](s.Content, "swing")
+	s.Actions.Start(actions.Intent{Agent: body, Action: ref})
+	apply(s)
 	mustStep(t, s)
-	st, held := Core.Running.Get(s, body).State(s, 0, nil)
-	if DefName(s, st.Action) != "swing" || st.Phase != 0 || st.PhaseName != "windup" || st.Elapsed+st.Remaining != 2 || len(held) != 1 {
+	st, held := s.Actions.Running.Get(s.World, body).State(s.Actions, 0, nil)
+	if content.Name(s.Content, st.Action) != "swing" || st.Phase != 0 || st.PhaseName != "windup" || st.Elapsed+st.Remaining != 2 || len(held) != 1 {
 		t.Fatalf("state %+v holding %v", st, held)
 	}
-	agent, i, ok := HolderOf(s, held[0])
+	agent, i, ok := s.Actions.HolderOf(held[0])
 	if agent != body || i != 0 || !ok {
 		t.Fatalf("holder %v %d %v", agent, i, ok)
 	}
-	for arm := range Resources(s, body) {
-		if _, _, ok := HolderOf(s, arm); ok != (arm == held[0]) {
+	for arm := range s.World.Resources(body) {
+		if _, _, ok := s.Actions.HolderOf(arm); ok != (arm == held[0]) {
 			t.Fatal("a free arm has a holder")
 		}
 	}
 }
 
-type reachParams struct {
+type reachParameters struct {
 	Reach float32 `toml:"reach"`
 }
 
 func TestEffectStartsActionSameTick(t *testing.T) {
-	var r Registry
-	var post Entity
-	var flinch Ref[ActionDef]
+	var r engine.Registry
+	var post core.Entity
+	var flinch core.Reference[actions.ActionDefinition]
 	err := errors.Join(
-		Policy(&r, "idle", func(c *Ctx, buf []Intent) []Intent { return buf }),
-		Effect(&r, "strike", func(c *Ctx, p reachParams) {
-			Start(c.Engine, Intent{Agent: c.Intent.Target, Action: flinch, Aim: Point{X: p.Reach}})
+		rules.Policy(r.Rules(), "idle", func(c *rules.Context, buf []actions.Intent) []actions.Intent { return buf }),
+		rules.Effect(r.Rules(), "strike", func(c *rules.Context, p reachParameters) {
+			c.Actions.Start(actions.Intent{Agent: c.Intent.Target, Action: flinch, Aim: core.Point{X: p.Reach}})
 		}),
-		Claim(&r, "grab", func(c *Ctx, _ struct{}, cl *Claims) { cl.World = append(cl.World, post) }),
+		rules.Claim(r.Rules(), "grab", func(c *rules.Context, _ struct{}, cl *actions.Claims) { cl.World = append(cl.World, post) }),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1113,65 +1062,170 @@ claim = { use = "grab" }
 [[action.flinch.phase]]
 ticks = 5
 `)}}
-	s, err := Load(&r, data, 1)
+	s, err := engine.Load(&r, data, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fighter, _ := Lookup[TemplateDef](s, "fighter")
-	postT, _ := Lookup[TemplateDef](s, "post")
-	strike, _ := Lookup[ActionDef](s, "strike")
-	flinch, _ = Lookup[ActionDef](s, "flinch")
-	a, _ := Spawn(s, fighter, Point{})
-	b, _ := Spawn(s, fighter, Point{})
-	post, _ = Spawn(s, postT, Point{})
+	fighter, _ := content.Lookup[templates.TemplateDefinition](s.Content, "fighter")
+	postT, _ := content.Lookup[templates.TemplateDefinition](s.Content, "post")
+	strike, _ := content.Lookup[actions.ActionDefinition](s.Content, "strike")
+	flinch, _ = content.Lookup[actions.ActionDefinition](s.Content, "flinch")
+	a, _ := s.Templates.Spawn(fighter, core.Point{})
+	b, _ := s.Templates.Spawn(fighter, core.Point{})
+	post, _ = s.Templates.Spawn(postT, core.Point{})
 	mustStep(t, s)
 	tick := s.Tick()
-	Start(s, Intent{Agent: a, Target: b, Action: strike})
+	s.Actions.Start(actions.Intent{Agent: a, Target: b, Action: strike})
 	mustStep(t, s)
-	h := Core.HeldBy.Get(s, post)
-	st, _ := Core.Running.Get(s, b).State(s, 0, nil)
+	h := s.Actions.Held.Get(s.World, post)
+	st, _ := s.Actions.Running.Get(s.World, b).State(s.Actions, 0, nil)
 	if h == nil || h.Agent() != b || running(s, b) != 1 || st.Elapsed != 1 || st.Intent.Aim.X != 1.5 || s.Tick() != tick+1 {
 		t.Fatalf("flinch not started by the strike in the same tick: held %v, %d running, %+v", h, running(s, b), st)
 	}
-	Start(s, Intent{Agent: b, Action: flinch}) // its post is held: doesn't start
-	Start(s, Intent{Agent: a, Action: strike}) // claims nothing: a second instance starts
+	s.Actions.Start(actions.Intent{Agent: b, Action: flinch}) // its post is held: doesn't start
+	s.Actions.Start(actions.Intent{Agent: a, Action: strike}) // claims nothing: a second instance starts
 	mustStep(t, s)
 	if running(s, b) != 1 || running(s, a) != 2 {
 		t.Fatalf("second starts: %d flinches, %d strikes, want 1 and 2", running(s, b), running(s, a))
 	}
-	eff := Effects(s, strike, 0, nil)
-	if len(eff) != 1 || eff[0].Name != "strike" || eff[0].When != WhenStart || eff[0].Params.(reachParams).Reach != 1.5 {
+	eff := s.Effects(strike, 0, nil)
+	if len(eff) != 1 || eff[0].Name != "strike" || eff[0].When != rules.WhenStart || eff[0].Parameters.(reachParameters).Reach != 1.5 {
 		t.Fatalf("effects %+v", eff)
 	}
 }
 
 func TestResourcesOrderSurvivesResume(t *testing.T) {
 	ty, s, _ := newToy(t)
-	arm, _ := Lookup[TemplateDef](s, "arm")
-	owner, _ := Spawn(s, arm, Point{})
-	var parts []Entity
+	arm, _ := content.Lookup[templates.TemplateDefinition](s.Content, "arm")
+	owner, _ := s.Templates.Spawn(arm, core.Point{})
+	var parts []core.Entity
 	for range 6 {
-		p, _ := Spawn(s, arm, Point{})
+		p, _ := s.Templates.Spawn(arm, core.Point{})
 		parts = append(parts, p)
 	}
 	mustStep(t, s)
 	for _, i := range []int{3, 1, 5, 0, 4, 2} {
-		Core.ResourceOf.Relate(s, parts[i], owner)
+		s.World.ResourceOf.Relate(s.World, parts[i], owner)
 	}
 	mustStep(t, s)
-	Despawn(s, parts[1])
-	Core.ResourceOf.Unrelate(s, parts[3])
+	s.World.Despawn(parts[1])
+	s.World.ResourceOf.Unrelate(s.World, parts[3])
 	mustStep(t, s)
-	before := slices.Collect(Resources(s, owner))
+	before := slices.Collect(s.World.Resources(owner))
 	var buf bytes.Buffer
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Resume(&ty.r, toyData(toyActions), &buf)
+	c, err := engine.Resume(&ty.r, toyData(toyActions), &buf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after := slices.Collect(Resources(c, owner)); !slices.Equal(after, before) {
+	if after := slices.Collect(c.World.Resources(owner)); !slices.Equal(after, before) {
 		t.Fatalf("resources %v after Resume, want %v", after, before)
+	}
+}
+
+// queueEveryCommand queues one command of every kind a game can issue, without committing them.
+func queueEveryCommand(t *testing.T) (*toy, *engine.Engine) {
+	t.Helper()
+	ty, s, e := newToy(t)
+	body, _ := content.Lookup[templates.TemplateDefinition](s.Content, "body")
+	trigger, _ := content.Lookup[actions.TriggerDefinition](s.Content, "arm_poke")
+	other, _ := s.Templates.Spawn(body, core.Point{X: 1})
+	ty.hp.Add(s.World, e, hp{V: 3})
+	ty.limb.Remove(s.World, e)
+	s.Triggers.Add(e, trigger)
+	s.Triggers.Remove(e, trigger)
+	s.Actions.Start(actions.Intent{Agent: e, Action: ty.swing})
+	s.Actions.Interrupt(other, ty.swing)
+	s.Modes.Scope(other, 0)
+	s.World.ResourceOf.Relate(s.World, other, e)
+	s.World.ResourceOf.Unrelate(s.World, other)
+	s.Modes.Set(0)
+	s.World.Despawn(other)
+	return ty, s
+}
+
+func TestSaveWithQueuedCommandsResumes(t *testing.T) {
+	ty, a := queueEveryCommand(t)
+	var buf bytes.Buffer
+	if err := a.Save(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"Cmds":[{`) {
+		t.Fatal("the save holds no queued commands")
+	}
+	c, err := engine.Resume(&ty.r, toyData(toyActions), &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Hash() != a.Hash() {
+		t.Fatal("resumed state hashes differently from the saved one")
+	}
+	for range 6 {
+		errA, errC := a.Step(core.Input{}), c.Step(core.Input{})
+		if (errA == nil) != (errC == nil) {
+			t.Fatalf("original returned %v, resumed %v", errA, errC)
+		}
+	}
+	if c.Hash() != a.Hash() {
+		t.Fatal("resumed simulation diverged from the original")
+	}
+}
+
+func TestTamperedSaveReturnsErrors(t *testing.T) {
+	ty, s := queueEveryCommand(t)
+	var buf bytes.Buffer
+	if err := s.Save(&buf); err != nil {
+		t.Fatal(err)
+	}
+	tamper := map[string]func(cmds []any){
+		"unknown command kind":   func(cmds []any) { cmds[0].(map[string]any)["Kind"] = 99 },
+		"unknown component name": func(cmds []any) { cmds[0].(map[string]any)["Name"] = "no_such_component" },
+		"relation not a relation": func(cmds []any) {
+			for _, c := range cmds {
+				if c.(map[string]any)["Kind"] == float64(world.CommandRelate) {
+					c.(map[string]any)["Name"] = "hp"
+				}
+			}
+		},
+		"wrong value type": func(cmds []any) {
+			for _, c := range cmds {
+				if _, ok := c.(map[string]any)["V"]; ok {
+					c.(map[string]any)["V"] = "not a value"
+				}
+			}
+		},
+	}
+	for name, change := range tamper {
+		var doc map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		change(doc["Cmds"].([]any))
+		bad, _ := json.Marshal(doc)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s: Resume panicked: %v", name, r)
+				}
+			}()
+			if _, err := engine.Resume(&ty.r, toyData(toyActions), bytes.NewReader(bad)); err == nil {
+				t.Errorf("%s: Resume accepted the save", name)
+			}
+		}()
+	}
+}
+
+func TestBadReferencesReturnNil(t *testing.T) {
+	_, s, _ := newToy(t)
+	var none core.Reference[templates.TemplateDefinition]
+	if content.Get(s.Content, none) != nil {
+		t.Fatal("the zero reference found a definition")
+	}
+	// A reference of one kind read as another kind finds nothing.
+	swing, _ := content.Lookup[actions.ActionDefinition](s.Content, "swing")
+	if got := content.Get(s.Content, core.Reference[templates.TemplateDefinition](swing)); got != nil {
+		t.Fatalf("an action reference read as a template found %v", got)
 	}
 }

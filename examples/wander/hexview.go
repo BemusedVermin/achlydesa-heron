@@ -1,4 +1,4 @@
-// This file is the wander example's own hexspace painter: client code built on render.Painter, not part of render.
+// This file is the wander example's own hexspace painter: client code built on scene.Painter, not part of render.
 
 package main
 
@@ -12,7 +12,11 @@ import (
 	"strconv"
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
-	"github.com/BemusedVermin/achlydesa-heron/render"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/world"
+	"github.com/BemusedVermin/achlydesa-heron/render/options"
+	"github.com/BemusedVermin/achlydesa-heron/render/scene"
 	"github.com/BemusedVermin/achlydesa-heron/std/hexspace"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
@@ -31,15 +35,15 @@ var errNoSim = errors.New("wander: no engine passed to the hexView")
 // hexSpace is what a hexView needs of the engine's space instance, which it reads from Engine.Space on every call, so one hexView serves any engine whose space is a hexspace.
 type hexSpace interface {
 	Config() hexspace.Config
-	LoadedChunks(buf []hexspace.ChunkCoord) []hexspace.ChunkCoord
-	TerrainAt(q, r, layer int32) engine.Ref[hexspace.Terrain]
+	LoadedChunks(buf []hexspace.ChunkCoordinate) []hexspace.ChunkCoordinate
+	TerrainAt(q, r, layer int32) core.Reference[hexspace.Terrain]
 	CellCenter(q, r int32) (x, y float32)
 }
 
 // hexBodies names the hexspace component tables (registry-wide, the same for every engine) whose entities a hexView draws as sprites.
 type hexBodies struct {
-	Position engine.Table[hexspace.Position]
-	Body     engine.Table[hexspace.Body]
+	Position world.Table[hexspace.Position]
+	Body     world.Table[hexspace.Body]
 }
 
 // hexView draws the engine's hexspace for a render.Viewer: add it to Viewer.Painters.
@@ -51,9 +55,9 @@ type hexView struct {
 	// Options holds every tunable choice of the hexView: start from defaultHexOptions(); Update returns hexOptions.Validate's error, and nothing is drawn, while they are invalid.
 	Options hexOptions
 	// BodyImage, if set, gives the image and source rectangle drawn for body e, as Sprite.Image and Sprite.Src; a nil image keeps the plain circle.
-	BodyImage func(e engine.Entity) (*ebiten.Image, image.Rectangle)
+	BodyImage func(e core.Entity) (*ebiten.Image, image.Rectangle)
 	// TerrainTile, if set, gives the image and source rectangle drawn for cells of terrain t: the rectangle (empty means the whole image) is stretched over the cell's bounding box and clipped to the hexagon, so supply flat-top art for FlatTop spaces; a nil image keeps the flag-based fill, as do cells narrower than hexOptions.TileMinPixels.
-	TerrainTile func(t engine.Ref[hexspace.Terrain]) (*ebiten.Image, image.Rectangle)
+	TerrainTile func(t core.Reference[hexspace.Terrain]) (*ebiten.Image, image.Rectangle)
 	// Layers, if set, chooses which layers' terrain and bodies are drawn while hexView.Layer is shown, and the premultiplied tint each is multiplied by; drawn layers' terrain goes lowest first, under all sprites. Nil draws only the camera's layer, untinted.
 	Layers func(shown, layer int32) (draw bool, tint color.RGBA)
 
@@ -61,14 +65,14 @@ type hexView struct {
 	checked   hexOptions
 	valid     bool
 	optErr    error
-	chunks    []hexspace.ChunkCoord
+	chunks    []hexspace.ChunkCoordinate
 	layers    []int32
 	path      vector.Path
 	fill      [terrainKinds]vector.Path
 	stroke    vector.StrokeOptions
 	pathDraw  vector.DrawPathOptions
 	fillDraw  [terrainKinds]vector.DrawPathOptions
-	lastRef   engine.Ref[hexspace.Terrain]
+	lastRef   core.Reference[hexspace.Terrain]
 	lastKind  int
 	tiles     tileState
 	triDraw   ebiten.DrawTrianglesOptions
@@ -76,16 +80,16 @@ type hexView struct {
 	noTerrain bool
 }
 
-var _ render.Painter = (*hexView)(nil)
+var _ scene.Painter = (*hexView)(nil)
 
 // check fetches the engine's space into v.sp and validates hexOptions when they have changed since the last check, returning the standing error.
 func (v *hexView) check(s *engine.Engine) error {
 	if s == nil {
 		return errNoSim
 	}
-	sp, ok := s.Space().(hexSpace)
+	sp, ok := s.Space.Instance().(hexSpace)
 	if !ok {
-		return fmt.Errorf("wander: the engine's space %T lacks the hexSpace methods", s.Space())
+		return fmt.Errorf("wander: the engine's space %T lacks the hexSpace methods", s.Space.Instance())
 	}
 	v.sp = sp
 	if v.valid && v.Options == v.checked {
@@ -100,7 +104,7 @@ func (v *hexView) check(s *engine.Engine) error {
 }
 
 func keyPressed(k ebiten.Key) bool {
-	return k != render.KeyNone && inpututil.IsKeyJustPressed(k)
+	return k != options.KeyNone && inpututil.IsKeyJustPressed(k)
 }
 
 // Update toggles the grid and terrain and moves the layer on their keys.
@@ -127,7 +131,7 @@ func (v *hexView) Update(s *engine.Engine) error {
 // AppendKeys appends the hexView's bound keys.
 func (v *hexView) AppendKeys(buf []ebiten.Key) []ebiten.Key {
 	for _, k := range [...]ebiten.Key{v.Options.GridKey, v.Options.TerrainKey, v.Options.LayerUpKey, v.Options.LayerDownKey} {
-		if k != render.KeyNone {
+		if k != options.KeyNone {
 			buf = append(buf, k)
 		}
 	}
@@ -144,7 +148,7 @@ func (v *hexView) AppendOverlay(b []byte) []byte {
 		k    ebiten.Key
 		what string
 	}{{o.GridKey, " grid  "}, {o.TerrainKey, " terrain  "}, {o.LayerUpKey, " layer up  "}, {o.LayerDownKey, " layer down  "}} {
-		if k.k != render.KeyNone {
+		if k.k != options.KeyNone {
 			b = append(b, k.k.String()...)
 			b = append(b, k.what...)
 		}
@@ -153,7 +157,7 @@ func (v *hexView) AppendOverlay(b []byte) []byte {
 }
 
 // Paint draws the shown layers' terrain, then the grid.
-func (v *hexView) Paint(s *engine.Engine, screen *ebiten.Image, cam render.Camera) {
+func (v *hexView) Paint(s *engine.Engine, screen *ebiten.Image, cam scene.Camera) {
 	if v.check(s) != nil {
 		return
 	}
@@ -168,17 +172,17 @@ func (v *hexView) Paint(s *engine.Engine, screen *ebiten.Image, cam render.Camer
 }
 
 // Sprites appends a sprite for each body on a shown layer.
-func (v *hexView) Sprites(s *engine.Engine, _ render.Camera, buf []render.Sprite) []render.Sprite {
+func (v *hexView) Sprites(s *engine.Engine, _ scene.Camera, buf []scene.Sprite) []scene.Sprite {
 	if v.check(s) != nil || v.Bodies == nil {
 		return buf
 	}
-	for e, row := range engine.Query2(s, v.Bodies.Position, v.Bodies.Body) {
+	for e, row := range world.Query2(s.World, v.Bodies.Position, v.Bodies.Body) {
 		p := row.A.Point()
 		draw, tint := v.layerShown(int32(math.Round(float64(p.Z))))
 		if !draw {
 			continue
 		}
-		sp := render.Sprite{Entity: e, At: p, Radius: row.B.Radius(), Color: mulColor(v.Options.Body, tint), Tint: tint}
+		sp := scene.Sprite{Entity: e, At: p, Radius: row.B.Radius(), Color: mulColor(v.Options.Body, tint), Tint: tint}
 		if v.BodyImage != nil {
 			sp.Image, sp.Src = v.BodyImage(e)
 		}
@@ -195,12 +199,12 @@ func (v *hexView) layerShown(l int32) (bool, color.RGBA) {
 	return v.Layers(v.Layer, l)
 }
 
-func (v *hexView) terrainKind(s *engine.Engine, ref engine.Ref[hexspace.Terrain]) int {
+func (v *hexView) terrainKind(s *engine.Engine, ref core.Reference[hexspace.Terrain]) int {
 	if ref == v.lastRef {
 		return v.lastKind
 	}
 	kind := terrainOpen
-	if t := engine.Def(s, ref); t != nil {
+	if t := content.Get(s.Content, ref); t != nil {
 		switch {
 		case t.Solid:
 			kind = terrainSolid
@@ -213,7 +217,7 @@ func (v *hexView) terrainKind(s *engine.Engine, ref engine.Ref[hexspace.Terrain]
 }
 
 // drawTerrain draws the terrain of each shown layer with a loaded chunk, lowest first, sharing hexOptions.TerrainMaxCells between them.
-func (v *hexView) drawTerrain(s *engine.Engine, screen *ebiten.Image, cam render.Camera, g hexGeom, w, h int) {
+func (v *hexView) drawTerrain(s *engine.Engine, screen *ebiten.Image, cam scene.Camera, g hexGeom, w, h int) {
 	v.layers = v.layers[:0]
 	if v.Layers == nil {
 		v.layers = append(v.layers, v.Layer)
@@ -233,7 +237,7 @@ func (v *hexView) drawTerrain(s *engine.Engine, screen *ebiten.Image, cam render
 	}
 }
 
-func (v *hexView) drawLayer(s *engine.Engine, screen *ebiten.Image, cam render.Camera, g hexGeom, w, h int, layer int32, tint color.RGBA, cells *int) {
+func (v *hexView) drawLayer(s *engine.Engine, screen *ebiten.Image, cam scene.Camera, g hexGeom, w, h int, layer int32, tint color.RGBA, cells *int) {
 	if !v.collectTerrain(s, cam, g, w, h, layer, tint, cells) {
 		return
 	}
@@ -256,7 +260,7 @@ func (v *hexView) drawLayer(s *engine.Engine, screen *ebiten.Image, cam render.C
 }
 
 // collectTerrain fills the flag paths and tile batches (vertices coloured tint) for the visible loaded cells on layer, counting them in cells against hexOptions.TerrainMaxCells; false if cells are too small to draw.
-func (v *hexView) collectTerrain(sim *engine.Engine, cam render.Camera, g hexGeom, w, h int, layer int32, tint color.RGBA, cells *int) bool {
+func (v *hexView) collectTerrain(sim *engine.Engine, cam scene.Camera, g hexGeom, w, h int, layer int32, tint color.RGBA, cells *int) bool {
 	s := cam.Scale
 	o := &v.Options
 	if g.across*float64(s) < o.TerrainMinPixels {
@@ -272,7 +276,7 @@ func (v *hexView) collectTerrain(sim *engine.Engine, cam render.Camera, g hexGeo
 	x1, y1 := cam.ToWorld(float32(w), float32(h), w, h)
 	r0, r1 := g.rows(x0, y0, x1, y1)
 	n := v.sp.Config().ChunkSize
-	v.lastRef, v.lastKind = engine.Ref[hexspace.Terrain]{}, terrainOpen
+	v.lastRef, v.lastKind = core.Reference[hexspace.Terrain]{}, terrainOpen
 	for i := range v.fill {
 		v.fill[i].Reset()
 	}
@@ -288,7 +292,7 @@ func (v *hexView) collectTerrain(sim *engine.Engine, cam render.Camera, g hexGeo
 				*cells++
 				ch := v.chooseTile(sim, v.sp.TerrainAt(q, r, c.Layer), g, textured)
 				x, y := v.sp.CellCenter(q, r)
-				sx, sy := cam.ToScreen(engine.Point{X: x, Y: y}, w, h)
+				sx, sy := cam.ToScreen(core.Point{X: x, Y: y}, w, h)
 				if ch.batch >= 0 {
 					b := &v.tiles.batches[ch.batch]
 					b.vs, b.is = appendHex(b.vs, b.is, sx, sy, &cx, &cy, &ch.u, &ch.v, tint)
@@ -306,7 +310,7 @@ func (v *hexView) collectTerrain(sim *engine.Engine, cam render.Camera, g hexGeo
 	return true
 }
 
-func (v *hexView) drawGrid(screen *ebiten.Image, cam render.Camera, g hexGeom, w, h int) {
+func (v *hexView) drawGrid(screen *ebiten.Image, cam scene.Camera, g hexGeom, w, h int) {
 	s := cam.Scale
 	if g.across*float64(s) < v.Options.GridMinPixels {
 		return
@@ -328,7 +332,7 @@ func (v *hexView) drawGrid(screen *ebiten.Image, cam render.Camera, g hexGeom, w
 		q0, q1 := g.cols(r, x0, y0, x1, y1)
 		for q := q0; q <= q1; q++ {
 			x, y := v.sp.CellCenter(q, r)
-			sx, sy := cam.ToScreen(engine.Point{X: x, Y: y}, w, h)
+			sx, sy := cam.ToScreen(core.Point{X: x, Y: y}, w, h)
 			v.path.MoveTo(sx+cx[0], sy+cy[0])
 			for i := 1; i < 4; i++ {
 				v.path.LineTo(sx+cx[i], sy+cy[i])

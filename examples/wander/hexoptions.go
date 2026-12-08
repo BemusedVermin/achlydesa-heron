@@ -6,7 +6,7 @@ import (
 	"image/color"
 	"math"
 
-	"github.com/BemusedVermin/achlydesa-heron/render"
+	"github.com/BemusedVermin/achlydesa-heron/render/options"
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
@@ -26,13 +26,13 @@ type hexOptions struct {
 	TileMinPixels float64
 	// Filter samples terrain tile images; one of ebiten.FilterNearest, FilterLinear, FilterPixelated.
 	Filter ebiten.Filter
-	// GridKey toggles the hex grid; render.KeyNone unbinds it.
+	// GridKey toggles the hex grid; options.KeyNone unbinds it.
 	GridKey ebiten.Key
-	// TerrainKey toggles terrain; render.KeyNone unbinds it.
+	// TerrainKey toggles terrain; options.KeyNone unbinds it.
 	TerrainKey ebiten.Key
-	// LayerUpKey raises hexView.Layer by one; render.KeyNone unbinds it.
+	// LayerUpKey raises hexView.Layer by one; options.KeyNone unbinds it.
 	LayerUpKey ebiten.Key
-	// LayerDownKey lowers hexView.Layer by one; render.KeyNone unbinds it. Bound keys must be distinct.
+	// LayerDownKey lowers hexView.Layer by one; options.KeyNone unbinds it. Bound keys must be distinct.
 	LayerDownKey ebiten.Key
 	// Body fills bodies drawn without a BodyImage.
 	Body color.RGBA
@@ -96,11 +96,11 @@ func (o hexOptions) Validate() error {
 		k    ebiten.Key
 	}{{"GridKey", o.GridKey}, {"TerrainKey", o.TerrainKey}, {"LayerUpKey", o.LayerUpKey}, {"LayerDownKey", o.LayerDownKey}}
 	for i, k := range keys {
-		if k.k == render.KeyNone {
+		if k.k == options.KeyNone {
 			continue
 		}
 		if k.k < 0 || k.k > ebiten.KeyMax {
-			bad(k.name, "an ebiten key or render.KeyNone", int(k.k))
+			bad(k.name, "an ebiten key or options.KeyNone", int(k.k))
 			continue
 		}
 		for _, prev := range keys[:i] {

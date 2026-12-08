@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
 )
 
 // measure steps at least minTicks ticks and returns each one's time, also passing it to after if set.
@@ -24,7 +27,7 @@ func measure(b *testing.B, s *engine.Engine, minTicks int, after func(time.Durat
 			b.StopTimer()
 		}
 		t0 := stressNow()
-		err := s.Step(engine.Input{})
+		err := s.Step(core.Input{})
 		all[i] = time.Duration(stressNow() - t0)
 		if err != nil {
 			b.Fatalf("tick %d: %v", s.Tick()-1, err)
@@ -55,7 +58,7 @@ func reportWorst(b *testing.B, prefix string, durs []time.Duration) {
 	b.ReportMetric(float64(over8), prefix+"over8ms-ticks")
 	b.ReportMetric(float64(over16), prefix+"over16.6ms-ticks")
 	b.ReportMetric(float64(longest), prefix+"longest-over8ms-run")
-	reportDist(b, prefix, durs)
+	reportDistance(b, prefix, durs)
 }
 
 func heapNow() int64 {
@@ -71,7 +74,7 @@ func BenchmarkScale(b *testing.B) {
 			if n > 5_000 && testing.Short() {
 				b.Skip("long variant")
 			}
-			s, _ := newStressScene(b, 1, stressCfg{agents: n})
+			s, _ := newStressScene(b, 1, stressConfig{agents: n})
 			stepN(b, s, stressWarmup)
 			reportWorst(b, "", measure(b, s, stressMinTicks, nil))
 		})
@@ -108,19 +111,19 @@ func BenchmarkHerd(b *testing.B) {
 	for _, n := range []int{500, 5_000} {
 		b.Run(fmt.Sprintf("agents=%d", n), func(b *testing.B) {
 			var decides, ends int
-			s, _ := newStressScene(b, 1, stressCfg{
+			s, _ := newStressScene(b, 1, stressConfig{
 				agents:  n,
 				actions: herdActions,
 				names:   []string{"herd_arms", "herd_legs", "herd_head"},
-				policy: func(st *stressScene, _ *engine.Ctx, buf []engine.Intent) []engine.Intent {
+				policy: func(st *stressScene, _ *rules.Context, buf []actions.Intent) []actions.Intent {
 					decides++
 					for _, a := range st.acts {
-						buf = append(buf, engine.Intent{Action: a})
+						buf = append(buf, actions.Intent{Action: a})
 					}
 					return buf
 				},
 				extra: func(r *engine.Registry, _ *stressScene) error {
-					return engine.Effect(r, "herd_end", func(*engine.Ctx, struct{}) { ends++ })
+					return rules.Effect(r.Rules(), "herd_end", func(*rules.Context, struct{}) { ends++ })
 				},
 			})
 			stepN(b, s, stressWarmup)
@@ -147,13 +150,13 @@ func BenchmarkMassDespawn(b *testing.B) {
 		b.Run(fmt.Sprintf("agents=%d", n), func(b *testing.B) {
 			var interrupts, cycles, churn int // churn is 1 on a despawn tick, 2 on a respawn tick
 			var spawnErr error
-			var gone []stressPos
-			s, _ := newStressScene(b, 1, stressCfg{agents: n, extra: func(r *engine.Registry, st *stressScene) error {
-				if err := engine.On(r, engine.Core.Interrupted, func(*engine.Ctx, engine.Interrupted) { interrupts++ }, 0); err != nil {
+			var gone []stressPosition
+			s, _ := newStressScene(b, 1, stressConfig{agents: n, extra: func(r *engine.Registry, st *stressScene) error {
+				if err := rules.On(r.Rules(), r.Actions().Interrupted, func(*rules.Context, actions.Interrupted) { interrupts++ }, 0); err != nil {
 					return err
 				}
-				return engine.System(r, "churn", engine.Advance, nil, func(s *engine.Engine, _ *rand.Rand) {
-					switch s.Tick() % churnPeriod {
+				return rules.System(r.Rules(), "churn", actions.Advance, nil, func(environment *rules.Environment, _ *rand.Rand) {
+					switch environment.Clock.Ticks % churnPeriod {
 					case 0:
 						kept := st.agents[:0]
 						for i, e := range st.agents {
@@ -161,15 +164,15 @@ func BenchmarkMassDespawn(b *testing.B) {
 								kept = append(kept, e)
 								continue
 							}
-							gone = append(gone, *st.pos.Get(s, e))
-							engine.Despawn(s, e) // its parts cascade
+							gone = append(gone, *st.pos.Get(environment.World, e))
+							environment.World.Despawn(e) // its parts cascade
 						}
 						st.agents = kept
 						cycles++
 						churn = 1
 					case churnPeriod / 2:
 						for _, p := range gone {
-							e, err := st.spawn(s, p)
+							e, err := st.spawn(environment, p)
 							if err != nil {
 								spawnErr = err
 								return
@@ -222,8 +225,8 @@ type planState struct {
 // planner serves plan requests in FIFO order, spending at most limit work units per tick (0 means no limit).
 type planner struct {
 	limit      int
-	plans      map[engine.Entity]*planState
-	queue      []engine.Entity
+	plans      map[core.Entity]*planState
+	queue      []core.Entity
 	head       int
 	spent      int // units already spent on the request at the head
 	lat        []int
@@ -241,7 +244,7 @@ func planUnit(x uint64) uint64 {
 	return x
 }
 
-func (p *planner) policy(st *stressScene, c *engine.Ctx, buf []engine.Intent) []engine.Intent {
+func (p *planner) policy(st *stressScene, c *rules.Context, buf []actions.Intent) []actions.Intent {
 	ps := p.plans[c.Agent]
 	if ps == nil {
 		ps = &planState{}
@@ -249,19 +252,19 @@ func (p *planner) policy(st *stressScene, c *engine.Ctx, buf []engine.Intent) []
 	}
 	switch ps.state {
 	case planIdle:
-		ps.state, ps.asked, ps.choice = planPending, c.Engine.Tick(), c.Rand.Uint64()
+		ps.state, ps.asked, ps.choice = planPending, c.Clock.Ticks, c.Rand.Uint64()
 		p.queue = append(p.queue, c.Agent)
 		p.maxBacklog = max(p.maxBacklog, len(p.queue)-p.head)
 	case planReady:
 		ps.state = planIdle
 		for i := range 3 {
-			buf = append(buf, engine.Intent{Action: st.acts[(ps.choice>>(8*i))%uint64(len(st.acts))]})
+			buf = append(buf, actions.Intent{Action: st.acts[(ps.choice>>(8*i))%uint64(len(st.acts))]})
 		}
 	}
 	return buf
 }
 
-func (p *planner) run(s *engine.Engine, _ *rand.Rand) {
+func (p *planner) run(environment *rules.Environment, _ *rand.Rand) {
 	budget := p.limit
 	for p.head < len(p.queue) {
 		ps := p.plans[p.queue[p.head]]
@@ -280,7 +283,7 @@ func (p *planner) run(s *engine.Engine, _ *rand.Rand) {
 			break
 		}
 		ps.state = planReady
-		p.lat = append(p.lat, int(s.Tick()-ps.asked))
+		p.lat = append(p.lat, int(environment.Clock.Ticks-ps.asked))
 		p.head++
 		p.spent = 0
 	}
@@ -298,9 +301,9 @@ func BenchmarkHeavyPolicy(b *testing.B) {
 			name = "cap=unlimited"
 		}
 		b.Run(name, func(b *testing.B) {
-			p := &planner{limit: limit, plans: map[engine.Entity]*planState{}, lat: make([]int, 0, 1<<16)}
-			s, _ := newStressScene(b, 1, stressCfg{agents: stressAgents, policy: p.policy, extra: func(r *engine.Registry, _ *stressScene) error {
-				return engine.System(r, "planner", engine.Advance, nil, p.run)
+			p := &planner{limit: limit, plans: map[core.Entity]*planState{}, lat: make([]int, 0, 1<<16)}
+			s, _ := newStressScene(b, 1, stressConfig{agents: stressAgents, policy: p.policy, extra: func(r *engine.Registry, _ *stressScene) error {
+				return rules.System(r.Rules(), "planner", actions.Advance, nil, p.run)
 			}})
 			stepN(b, s, stressWarmup)
 			p.lat, p.maxBacklog = p.lat[:0], len(p.queue)-p.head

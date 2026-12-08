@@ -4,11 +4,12 @@ package shapes
 import (
 	"math"
 
-	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
 )
 
 // Arc appends the entities other than the agent within reach of it whose planar direction from it is within arc degrees centred on the intent's aim.
-func Arc(c *engine.Ctx, reach, arc float32, buf []engine.Entity) []engine.Entity {
+func Arc(c *rules.Context, reach, arc float32, buf []core.Entity) []core.Entity {
 	sp, from, ok := origin(c)
 	if !ok {
 		return buf
@@ -40,7 +41,7 @@ func Arc(c *engine.Ctx, reach, arc float32, buf []engine.Entity) []engine.Entity
 }
 
 // Circle appends the entities other than the agent within radius of it.
-func Circle(c *engine.Ctx, radius float32, buf []engine.Entity) []engine.Entity {
+func Circle(c *rules.Context, radius float32, buf []core.Entity) []core.Entity {
 	sp, from, ok := origin(c)
 	if !ok {
 		return buf
@@ -57,10 +58,10 @@ func Circle(c *engine.Ctx, radius float32, buf []engine.Entity) []engine.Entity 
 }
 
 // origin returns the space and the agent's position; false if there is no space or the agent has no position.
-func origin(c *engine.Ctx) (engine.Space, engine.Point, bool) {
-	sp := c.Engine.Space()
+func origin(c *rules.Context) (core.Space, core.Point, bool) {
+	sp := c.Space.Instance()
 	if sp == nil {
-		return nil, engine.Point{}, false
+		return nil, core.Point{}, false
 	}
 	from, ok := sp.At(c.Agent)
 	return sp, from, ok

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 )
 
 // Moves is how many neighbours a cell has; its zero value is invalid, so a Config always states it.
@@ -85,14 +85,14 @@ func (c Config) distance(dx, dy float64) float64 {
 	return math.Hypot(dx, dy)
 }
 
-// Cell packs cell (x, y) into an engine.Cell; any int32 pair packs, inside the bounds or not.
-func Cell(x, y int32) engine.Cell { return engine.Cell(uint64(uint32(x))<<32 | uint64(uint32(y))) }
+// Cell packs cell (x, y) into an core.Cell; any int32 pair packs, inside the bounds or not.
+func Cell(x, y int32) core.Cell { return core.Cell(uint64(uint32(x))<<32 | uint64(uint32(y))) }
 
-// Coords unpacks a cell made by this package.
-func Coords(c engine.Cell) (x, y int32) { return int32(uint32(uint64(c) >> 32)), int32(uint32(c)) }
+// Coordinates unpacks a cell made by this package.
+func Coordinates(c core.Cell) (x, y int32) { return int32(uint32(uint64(c) >> 32)), int32(uint32(c)) }
 
-// coord returns the cell coordinate holding metre v, clamped to the int32 range.
-func coord(v float32, size float32) int32 {
+// cellCoordinate returns the cell coordinate holding metre v, clamped to the int32 range.
+func cellCoordinate(v float32, size float32) int32 {
 	f := math.Floor(float64(v) / float64(size))
 	if f != f {
 		return math.MinInt32
@@ -100,7 +100,7 @@ func coord(v float32, size float32) int32 {
 	return int32(max(math.MinInt32, min(math.MaxInt32, f)))
 }
 
-func abs32(v int32) int32 {
+func absolute32(v int32) int32 {
 	if v < 0 {
 		return -v
 	}

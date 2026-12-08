@@ -5,6 +5,9 @@ import (
 	"testing/fstest"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 )
 
 const solidData = `
@@ -33,24 +36,24 @@ type spawnAt struct {
 }
 
 // openSpace loads solidData on open ground and spawns the templates at (x, 0) on layer z.
-func openSpace(t *testing.T, spawn ...spawnAt) (*Space, *engine.Engine, []engine.Entity) {
+func openSpace(t *testing.T, spawn ...spawnAt) (*Space, *engine.Engine, []core.Entity) {
 	t.Helper()
 	var r engine.Registry
-	if _, err := Register(&r, testConfig, func(*engine.Engine, int32, int32, int32, []engine.Ref[Terrain]) {}); err != nil {
+	if _, err := Register(&r, testConfig, func(*content.Definitions, int32, int32, int32, []core.Reference[Terrain]) {}); err != nil {
 		t.Fatal(err)
 	}
 	s, err := engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte(solidData)}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp, _ := From(s)
-	var es []engine.Entity
+	sp, _ := From(s.Space)
+	var es []core.Entity
 	for _, at := range spawn {
-		tmpl, ok := engine.Lookup[engine.TemplateDef](s, at.tmpl)
+		tmpl, ok := content.Lookup[templates.TemplateDefinition](s.Content, at.tmpl)
 		if !ok {
 			t.Fatalf("no template %q", at.tmpl)
 		}
-		e, err := engine.Spawn(s, tmpl, engine.Point{X: at.x, Z: at.z})
+		e, err := s.Templates.Spawn(tmpl, core.Point{X: at.x, Z: at.z})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -59,9 +62,9 @@ func openSpace(t *testing.T, spawn ...spawnAt) (*Space, *engine.Engine, []engine
 	return sp, s, es
 }
 
-func stepX(t *testing.T, sp *Space, s *engine.Engine, es []engine.Entity) []float32 {
+func stepX(t *testing.T, sp *Space, s *engine.Engine, es []core.Entity) []float32 {
 	t.Helper()
-	if err := s.Step(engine.Input{}); err != nil {
+	if err := s.Step(core.Input{}); err != nil {
 		t.Fatal(err)
 	}
 	xs := make([]float32, len(es))
@@ -120,30 +123,30 @@ func TestSolidOverlapCanOnlySeparate(t *testing.T) {
 func TestSolidWanderNeverCloses(t *testing.T) {
 	w := newWanderWith(t, 7, true)
 	w.step(t, 1)
-	var solid []engine.Entity
+	var solid []core.Entity
 	for _, e := range w.bodies {
-		if w.sp.Body.Get(w.s, e).Solid() {
+		if w.sp.Body.Get(w.s.World, e).Solid() {
 			solid = append(solid, e)
 		}
 	}
 	if len(solid) != wanderBodies/solidEvery {
 		t.Fatalf("%d solid bodies, want %d", len(solid), wanderBodies/solidEvery)
 	}
-	pts := func() []engine.Point {
-		out := make([]engine.Point, len(solid))
+	points := func() []core.Point {
+		out := make([]core.Point, len(solid))
 		for i, e := range solid {
 			out[i], _ = w.sp.At(e)
 		}
 		return out
 	}
-	start, prev := pts(), pts()
+	start, prev := points(), points()
 	sum := 2 * float64(0.3)
 	for range 600 {
 		w.step(t, 1)
-		cur := pts()
+		cur := points()
 		for i := range cur {
 			for j := i + 1; j < len(cur); j++ {
-				before, after := sqDist(prev[i].X, prev[i].Y, prev[j].X, prev[j].Y), sqDist(cur[i].X, cur[i].Y, cur[j].X, cur[j].Y)
+				before, after := squaredDistance(prev[i].X, prev[i].Y, prev[j].X, prev[j].Y), squaredDistance(cur[i].X, cur[i].Y, cur[j].X, cur[j].Y)
 				if after < sum*sum && after < before {
 					t.Fatalf("solid bodies %d and %d closed from %v to %v while overlapping", i, j, before, after)
 				}

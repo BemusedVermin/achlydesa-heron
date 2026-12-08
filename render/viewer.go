@@ -10,6 +10,12 @@ import (
 	"time"
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/render/internal/stats"
+	"github.com/BemusedVermin/achlydesa-heron/render/internal/text"
+	"github.com/BemusedVermin/achlydesa-heron/render/internal/texture"
+	"github.com/BemusedVermin/achlydesa-heron/render/options"
+	"github.com/BemusedVermin/achlydesa-heron/render/scene"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
@@ -24,24 +30,24 @@ var (
 // Viewer is an ebiten.Game that runs one Step per Update and draws its Painters, the painters' and the Scene's sprites, the Scene's UI, a timings overlay and an entity inspector; its key and mouse use, set in Options, is also visible to Scene.Input.
 type Viewer struct {
 	Sim    *engine.Engine
-	Scene  Scene
-	Camera Camera
+	Scene  scene.Scene
+	Camera scene.Camera
 	// Options holds every tunable choice of the viewer: start from DefaultOptions(); Update returns Options.Validate's error, and Draw draws nothing, while they are invalid. They may be changed between frames.
-	Options Options
-	// Paused stops the simulation: Update keeps handling the camera, inspector and painters and keeps calling Scene.Input, but does not Step or call Stepped. The actions Input returns while paused are queued, not dropped, and from the first update after resuming each Step takes the oldest queued actions, at most engine.MaxInputActions a tick, so orders a game issues while paused take effect, in order, from the first tick after it resumes, and every tick's recorded input is exactly what it stepped. Options.Keys.Pause toggles it; the game may also set it (a Scene holding the *Viewer can read it, e.g. to issue orders only while paused). The queue only grows while paused, by what Input returns.
+	Options options.Options
+	// Paused stops the simulation: Update keeps handling the camera, inspector and painters and keeps calling Scene.Input, but does not Step or call Stepped. The actions Input returns while paused are queued, not dropped, and from the first update after resuming each Step takes the oldest queued actions, at most core.MaxInputActions a tick, so orders a game issues while paused take effect, in order, from the first tick after it resumes, and every tick's recorded input is exactly what it stepped. Options.Keys.Pause toggles it; the game may also set it (a Scene holding the *Viewer can read it, e.g. to issue orders only while paused). The queue only grows while paused, by what Input returns.
 	Paused bool
 	// Painters are the game's world drawing, run in order under the sprites; their sprites come before the Scene's.
-	Painters []Painter
+	Painters []scene.Painter
 
-	checked     Options
+	checked     options.Options
 	optErr      error
 	help        string
 	keys        []ebiten.Key
-	actions     []engine.InputAction
-	sprites     []Sprite
-	timings     []engine.SystemTiming
-	stats       stepStats
-	scratch     inspectScratch
+	actions     []core.InputAction
+	sprites     []scene.Sprite
+	timings     []engine.Timing
+	stats       stats.Steps
+	scratch     text.Scratch
 	pins        pinState
 	triDraw     ebiten.DrawTrianglesOptions
 	shape       vector.Path
@@ -56,8 +62,8 @@ type Viewer struct {
 	inspectW    int
 	stepErr     string
 	queueErr    string
-	queue       []engine.InputAction
-	shown       engine.Entity
+	queue       []core.InputAction
+	shown       core.Entity
 	frames      int
 	w, h        int
 	dragX       int
@@ -66,6 +72,22 @@ type Viewer struct {
 	dirty       bool
 	noOverlay   bool
 	noInspect   bool
+}
+
+// pinState tracks the entity pinned in the inspector.
+type pinState struct {
+	pinned core.Entity
+}
+
+// target returns the entity the inspector shows: a click pins hovered (or unpins on empty space), and a pin wins over hovering.
+func (p *pinState) target(hovered core.Entity, clicked bool) core.Entity {
+	if clicked {
+		p.pinned = hovered
+	}
+	if !p.pinned.IsZero() {
+		return p.pinned
+	}
+	return hovered
 }
 
 // Update handles the viewer's keys and mouse, then runs one simulation tick; a Step error is shown in the overlay and the game keeps running.
@@ -97,10 +119,10 @@ func (v *Viewer) Update() error {
 	if v.Paused {
 		return nil
 	}
-	n := min(len(v.actions), engine.MaxInputActions)
+	n := min(len(v.actions), core.MaxInputActions)
 	start := time.Now()
-	err := v.Sim.Step(engine.Input{Actions: v.actions[:n]})
-	v.stats.add(start, time.Since(start))
+	err := v.Sim.Step(core.Input{Actions: v.actions[:n]})
+	v.stats.Add(start, time.Since(start))
 	v.actions = v.actions[:copy(v.actions, v.actions[n:])]
 	if err != nil {
 		v.stepErr = "last step error, tick " + strconv.FormatUint(v.Sim.Tick(), 10) + ": " + err.Error()
@@ -121,14 +143,14 @@ func (v *Viewer) checkOptions() error {
 		return v.optErr
 	}
 	if c := v.Options.Input.QueueCap; c != cap(v.queue) {
-		v.queue = make([]engine.InputAction, c)
+		v.queue = make([]core.InputAction, c)
 		v.actions = v.queue[:copy(v.queue, v.actions)]
 	}
-	if v.Options.Stats.Window != v.checked.Stats.Window || len(v.stats.took) == 0 {
-		v.stats.resize(v.Options.Stats.Window)
+	if v.Options.Stats.Window != v.checked.Stats.Window || v.stats.Size() == 0 {
+		v.stats.Resize(v.Options.Stats.Window)
 	}
 	v.checked = v.Options
-	v.help = v.Options.helpText()
+	v.help = v.Options.HelpText()
 	v.dirty = true
 	return nil
 }
@@ -137,7 +159,7 @@ func (v *Viewer) checkOptions() error {
 func (v *Viewer) checkKeys() error {
 	v.keys = v.keys[:0]
 	for _, k := range [...]ebiten.Key{v.Options.Keys.Overlay, v.Options.Keys.Inspector, v.Options.Keys.Pause} {
-		if k != KeyNone {
+		if k != options.KeyNone {
 			v.keys = append(v.keys, k)
 		}
 	}
@@ -160,7 +182,7 @@ func (v *Viewer) checkKeys() error {
 }
 
 func keyPressed(k ebiten.Key) bool {
-	return k != KeyNone && inpututil.IsKeyJustPressed(k)
+	return k != options.KeyNone && inpututil.IsKeyJustPressed(k)
 }
 
 func (v *Viewer) handleInput() {
@@ -178,16 +200,16 @@ func (v *Viewer) handleInput() {
 		v.dirty = true
 	}
 	cx, cy := ebiten.CursorPosition()
-	if pan := o.Mouse.Pan; pan != MouseNone && ebiten.IsMouseButtonPressed(pan) {
+	if pan := o.Mouse.Pan; pan != options.MouseNone && ebiten.IsMouseButtonPressed(pan) {
 		if !inpututil.IsMouseButtonJustPressed(pan) {
-			v.Camera = v.Camera.pan(float32(cx-v.dragX), float32(cy-v.dragY))
+			v.Camera = v.Camera.Pan(float32(cx-v.dragX), float32(cy-v.dragY))
 		}
 		v.dragX, v.dragY = cx, cy
 	}
 	if _, wy := ebiten.Wheel(); wy != 0 && o.Mouse.WheelZoom {
-		v.Camera = v.Camera.zoomAt(float32(cx), float32(cy), v.w, v.h, float32(math.Pow(o.Camera.ZoomStep, wy)), o.Camera.MinScale, o.Camera.MaxScale)
+		v.Camera = v.Camera.ZoomAt(float32(cx), float32(cy), v.w, v.h, float32(math.Pow(o.Camera.ZoomStep, wy)), o.Camera.MinScale, o.Camera.MaxScale)
 	}
-	if o.Mouse.Pin != MouseNone && inpututil.IsMouseButtonJustPressed(o.Mouse.Pin) {
+	if o.Mouse.Pin != options.MouseNone && inpututil.IsMouseButtonJustPressed(o.Mouse.Pin) {
 		v.clicked = true
 	}
 }
@@ -210,13 +232,13 @@ func (v *Viewer) Draw(screen *ebiten.Image) {
 	v.drawSprites(screen, w, h)
 
 	cx, cy := ebiten.CursorPosition()
-	hovered := engine.Entity{}
-	if i := pick(v.sprites, v.Camera, float32(cx), float32(cy), w, h, o.Camera.PickPixels); i >= 0 {
+	hovered := core.Entity{}
+	if i := scene.Pick(v.sprites, v.Camera, float32(cx), float32(cy), w, h, o.Camera.PickPixels); i >= 0 {
 		hovered = v.sprites[i].Entity
 		v.ring(screen, i, w, h, o.Colors.Hover)
 	}
-	if !v.pins.pinned.IsZero() && !engine.Alive(v.Sim, v.pins.pinned) {
-		v.pins.pinned = engine.Entity{}
+	if !v.pins.pinned.IsZero() && !v.Sim.World.Alive(v.pins.pinned) {
+		v.pins.pinned = core.Entity{}
 	}
 	target := v.pins.target(hovered, v.clicked)
 	v.clicked = false
@@ -255,18 +277,18 @@ func (v *Viewer) drawSprites(screen *ebiten.Image, w, h int) {
 		s := v.Camera.Scale
 		src, ok := image.Rectangle{}, sp.Image != nil
 		if ok {
-			src, ok = fitSrc(sp.Image.Bounds(), sp.Src)
+			src, ok = texture.FitSrc(sp.Image.Bounds(), sp.Src)
 		}
 		if !ok {
 			v.flushQuads(screen)
 			switch {
-			case sp.isRect() && sp.Angle != 0:
+			case sp.IsRect() && sp.Angle != 0:
 				v.rectPath(x, y, sp.HalfW*s, sp.HalfH*s, sp)
 				v.shapeDraw.AntiAlias = v.Options.Draw.AntiAlias
 				v.shapeDraw.ColorScale.Reset()
 				v.shapeDraw.ColorScale.ScaleWithColor(sp.Color)
 				vector.FillPath(screen, &v.shape, nil, &v.shapeDraw)
-			case sp.isRect():
+			case sp.IsRect():
 				vector.FillRect(screen, x-sp.HalfW*s, y-sp.HalfH*s, 2*sp.HalfW*s, 2*sp.HalfH*s, sp.Color, v.Options.Draw.AntiAlias)
 			default:
 				vector.FillCircle(screen, x, y, sp.Radius*s, sp.Color, v.Options.Draw.AntiAlias)
@@ -279,14 +301,14 @@ func (v *Viewer) drawSprites(screen *ebiten.Image, w, h int) {
 		}
 		tint := sp.Tint
 		if tint == (color.RGBA{}) {
-			tint = white
+			tint = texture.White
 		}
 		hw, hh := sp.Radius*s, float32(0)
-		if sp.isRect() {
+		if sp.IsRect() {
 			hw, hh = sp.HalfW*s, sp.HalfH*s
 		}
-		sin, cos := sp.sincos()
-		v.quadVs, v.quadIs = appendQuad(v.quadVs, v.quadIs, src, x, y, hw, hh, sin, cos, tint)
+		sin, cos := sp.SinCos()
+		v.quadVs, v.quadIs = texture.AppendQuad(v.quadVs, v.quadIs, src, x, y, hw, hh, sin, cos, tint)
 	}
 	v.flushQuads(screen)
 }
@@ -304,7 +326,7 @@ func (v *Viewer) ring(screen *ebiten.Image, i, w, h int, c color.RGBA) {
 	sp := &v.sprites[i]
 	x, y := v.Camera.ToScreen(sp.At, w, h)
 	s, minPx, d := v.Camera.Scale, v.Options.Camera.PickPixels, &v.Options.Draw
-	if sp.isRect() {
+	if sp.IsRect() {
 		hw, hh := max(sp.HalfW*s, minPx), max(sp.HalfH*s, minPx)
 		if sp.Angle == 0 {
 			vector.StrokeRect(screen, x-hw, y-hh, 2*hw, 2*hh, d.RingWidth, c, d.AntiAlias)
@@ -322,11 +344,11 @@ func (v *Viewer) ring(screen *ebiten.Image, i, w, h int, c color.RGBA) {
 }
 
 // rectPath sets v.shape to the closed outline of a 2*hw by 2*hh pixel rectangle centred at screen (x, y), rotated by sp's Angle.
-func (v *Viewer) rectPath(x, y, hw, hh float32, sp *Sprite) {
-	sin, cos := sp.sincos()
+func (v *Viewer) rectPath(x, y, hw, hh float32, sp *scene.Sprite) {
+	sin, cos := sp.SinCos()
 	v.shape.Reset()
 	for i, c := range [4][2]float32{{-hw, -hh}, {hw, -hh}, {hw, hh}, {-hw, hh}} {
-		dx, dy := rotate(c[0], c[1], sin, cos)
+		dx, dy := scene.Rotate(c[0], c[1], sin, cos)
 		if i == 0 {
 			v.shape.MoveTo(x+dx, y+dy)
 		} else {
@@ -336,16 +358,16 @@ func (v *Viewer) rectPath(x, y, hw, hh float32, sp *Sprite) {
 	v.shape.Close()
 }
 
-func (v *Viewer) refresh(target engine.Entity) {
+func (v *Viewer) refresh(target core.Entity) {
 	v.dirty = false
-	v.timings = v.Sim.SystemTimings(v.timings[:0])
+	v.timings = v.Sim.Probe.Timings(v.timings[:0])
 	v.buf = v.buf[:0]
 	if v.Paused {
 		v.buf = append(v.buf, "paused, "...)
 		v.buf = strconv.AppendInt(v.buf, int64(len(v.actions)), 10)
 		v.buf = append(v.buf, " input actions queued\n"...)
 	}
-	v.buf = appendOverlay(v.buf, v.Sim.Tick(), v.stats.summary(), v.Sim.Counters(), v.timings)
+	v.buf = text.AppendOverlay(v.buf, v.Sim.Tick(), v.stats.Summary(), v.Sim.Probe.Counters(), v.timings)
 	v.buf = append(v.buf, v.help...)
 	for _, p := range v.Painters {
 		v.buf = p.AppendOverlay(v.buf)
@@ -365,10 +387,10 @@ func (v *Viewer) refresh(target engine.Entity) {
 	v.buf = v.buf[:0]
 	if !v.pins.pinned.IsZero() {
 		v.buf = append(v.buf, "pinned ("...)
-		v.buf = append(v.buf, mouseName(v.Options.Mouse.Pin)...)
+		v.buf = append(v.buf, options.MouseName(v.Options.Mouse.Pin)...)
 		v.buf = append(v.buf, "-click empty space to unpin)\n"...)
 	}
-	v.buf = appendInspect(v.buf, v.Sim, target, &v.scratch)
+	v.buf = text.AppendInspect(v.buf, v.Sim, target, &v.scratch)
 	v.inspect = string(v.buf)
 	v.inspectW = 0
 	line := 0

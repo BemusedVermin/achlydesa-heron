@@ -8,12 +8,18 @@ import (
 	"testing/fstest"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
+	"github.com/BemusedVermin/achlydesa-heron/engine/space"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 )
 
 func sector(t *testing.T, aimDeg, reach, arc float32) Sector {
 	t.Helper()
 	a := float64(aimDeg) * math.Pi / 180
-	s, err := NewSector(engine.Point{}, float32(math.Cos(a)), float32(math.Sin(a)), reach, arc)
+	s, err := NewSector(core.Point{}, float32(math.Cos(a)), float32(math.Sin(a)), reach, arc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,25 +29,25 @@ func sector(t *testing.T, aimDeg, reach, arc float32) Sector {
 func TestNewSectorErrors(t *testing.T) {
 	nan, inf := float32(math.NaN()), float32(math.Inf(1))
 	for _, c := range []struct {
-		apex               engine.Point
+		apex               core.Point
 		ax, ay, reach, arc float32
 	}{
-		{engine.Point{}, 0, 0, 1, 90},
-		{engine.Point{}, nan, 1, 1, 90},
-		{engine.Point{}, inf, 0, 1, 90},
-		{engine.Point{}, 1, 0, -1, 90},
-		{engine.Point{}, 1, 0, nan, 90},
-		{engine.Point{}, 1, 0, inf, 90},
-		{engine.Point{}, 1, 0, 1, -1},
-		{engine.Point{}, 1, 0, 1, nan},
-		{engine.Point{}, 1, 0, 1, inf},
-		{engine.Point{X: nan}, 1, 0, 1, 90},
+		{core.Point{}, 0, 0, 1, 90},
+		{core.Point{}, nan, 1, 1, 90},
+		{core.Point{}, inf, 0, 1, 90},
+		{core.Point{}, 1, 0, -1, 90},
+		{core.Point{}, 1, 0, nan, 90},
+		{core.Point{}, 1, 0, inf, 90},
+		{core.Point{}, 1, 0, 1, -1},
+		{core.Point{}, 1, 0, 1, nan},
+		{core.Point{}, 1, 0, 1, inf},
+		{core.Point{X: nan}, 1, 0, 1, 90},
 	} {
 		if _, err := NewSector(c.apex, c.ax, c.ay, c.reach, c.arc); err == nil {
 			t.Errorf("NewSector(%+v) gave no error", c)
 		}
 	}
-	if _, err := NewSector(engine.Point{Z: 3}, 0, -5, 0, 0); err != nil {
+	if _, err := NewSector(core.Point{Z: 3}, 0, -5, 0, 0); err != nil {
 		t.Errorf("zero reach and arc with a long aim: %v", err)
 	}
 }
@@ -106,7 +112,7 @@ func TestSectorHitsCircle(t *testing.T) {
 	}
 }
 
-func TestSectorHitsRect(t *testing.T) {
+func TestSectorHitsRectangle(t *testing.T) {
 	up := Facing{Cos: 0, Sin: 1}
 	diag, _ := FacingTo(1, 1)
 	cases := []struct {
@@ -143,8 +149,8 @@ func TestSectorHitsRect(t *testing.T) {
 	}
 	for _, c := range cases {
 		s := sector(t, c.aim, c.reach, c.arc)
-		if got := s.HitsRect(c.x, c.y, c.hx, c.hy, c.f); got != c.want {
-			t.Errorf("%s: HitsRect = %v, want %v", c.name, got, c.want)
+		if got := s.HitsRectangle(c.x, c.y, c.hx, c.hy, c.f); got != c.want {
+			t.Errorf("%s: HitsRectangle = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -154,14 +160,14 @@ func TestCircleTests(t *testing.T) {
 		t.Fatal("CircleHitsCircle")
 	}
 	up := Facing{Cos: 0, Sin: 1}
-	if !CircleHitsRect(0, 1.5, 0.6, 0, 0, 1, 0.1, up) { // the rectangle runs along Y when facing +Y
-		t.Fatal("CircleHitsRect missed along the turned rectangle")
+	if !CircleHitsRectangle(0, 1.5, 0.6, 0, 0, 1, 0.1, up) { // the rectangle runs along Y when facing +Y
+		t.Fatal("CircleHitsRectangle missed along the turned rectangle")
 	}
-	if CircleHitsRect(0, 1.5, 0.3, 0, 0, 1, 0.1, Facing{}) {
-		t.Fatal("CircleHitsRect hit an unturned rectangle")
+	if CircleHitsRectangle(0, 1.5, 0.3, 0, 0, 1, 0.1, Facing{}) {
+		t.Fatal("CircleHitsRectangle hit an unturned rectangle")
 	}
-	if !CircleHitsRect(1.1, 0.1, 0.15, 0, 0, 1, 0.1, Facing{}) || CircleHitsRect(1.2, 0.2, 0.1, 0, 0, 1, 0.1, Facing{}) {
-		t.Fatal("CircleHitsRect at the corner")
+	if !CircleHitsRectangle(1.1, 0.1, 0.15, 0, 0, 1, 0.1, Facing{}) || CircleHitsRectangle(1.2, 0.2, 0.1, 0, 0, 1, 0.1, Facing{}) {
+		t.Fatal("CircleHitsRectangle at the corner")
 	}
 }
 
@@ -179,8 +185,8 @@ func refInside(s *Sector, px, py float64) bool {
 	return diff <= math.Atan2(s.sinH, s.cosH)
 }
 
-// refDist is an independent distance from a point to the sector.
-func refDist(s *Sector, px, py float64) float64 {
+// referenceDistance is an independent distance from a point to the sector.
+func referenceDistance(s *Sector, px, py float64) float64 {
 	if refInside(s, px, py) {
 		return 0
 	}
@@ -203,8 +209,8 @@ func refDist(s *Sector, px, py float64) float64 {
 	return best
 }
 
-// TestSectorRectAgainstGrid compares HitsRect with a brute-force grid of points over each rectangle: a sample inside the sector must mean a hit, and a hit must have a sample within one grid step of the sector.
-func TestSectorRectAgainstGrid(t *testing.T) {
+// TestSectorRectangleAgainstGrid compares HitsRectangle with a brute-force grid of points over each rectangle: a sample inside the sector must mean a hit, and a hit must have a sample within one grid step of the sector.
+func TestSectorRectangleAgainstGrid(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 7))
 	arcs := []float32{0, 30, 90, 179, 180, 181, 270, 359, 360}
 	const n = 40
@@ -218,7 +224,7 @@ func TestSectorRectAgainstGrid(t *testing.T) {
 		if trial%17 == 0 {
 			reach = 0
 		}
-		apex := engine.Point{X: rng.Float32()*2 - 1, Y: rng.Float32()*2 - 1}
+		apex := core.Point{X: rng.Float32()*2 - 1, Y: rng.Float32()*2 - 1}
 		a := rng.Float64() * 2 * math.Pi
 		s, err := NewSector(apex, float32(math.Cos(a)), float32(math.Sin(a)), reach, arc)
 		if err != nil {
@@ -231,7 +237,7 @@ func TestSectorRectAgainstGrid(t *testing.T) {
 		}
 		b := rng.Float64() * 2 * math.Pi
 		f := Facing{Cos: float32(math.Cos(b)), Sin: float32(math.Sin(b))}
-		got := s.HitsRect(cx, cy, hx, hy, f)
+		got := s.HitsRectangle(cx, cy, hx, hy, f)
 		in, near := false, math.Inf(1)
 		fc, fs := f.axes()
 		for i := range n + 1 {
@@ -241,15 +247,15 @@ func TestSectorRectAgainstGrid(t *testing.T) {
 				wx, wy := rotate(fc, fs, lx, ly)
 				px, py := float64(cx)+wx, float64(cy)+wy
 				in = in || refInside(&s, px, py)
-				near = math.Min(near, refDist(&s, px, py))
+				near = math.Min(near, referenceDistance(&s, px, py))
 			}
 		}
 		tol := math.Hypot(float64(hx), float64(hy))/n + 1e-6
 		if in && !got {
-			t.Fatalf("trial %d: a grid point is inside sector %+v but HitsRect(%v, %v, %v, %v, %+v) is false", trial, s, cx, cy, hx, hy, f)
+			t.Fatalf("trial %d: a grid point is inside sector %+v but HitsRectangle(%v, %v, %v, %v, %+v) is false", trial, s, cx, cy, hx, hy, f)
 		}
 		if got && near > tol {
-			t.Fatalf("trial %d: HitsRect(%v, %v, %v, %v, %+v) is true but the grid is %v from sector %+v", trial, cx, cy, hx, hy, f, near, s)
+			t.Fatalf("trial %d: HitsRectangle(%v, %v, %v, %v, %+v) is true but the grid is %v from sector %+v", trial, cx, cy, hx, hy, f, near, s)
 		}
 		if got {
 			hits++
@@ -263,11 +269,11 @@ func TestSectorRectAgainstGrid(t *testing.T) {
 }
 
 type source struct {
-	parts  map[engine.Entity][]Part
-	facing map[engine.Entity]Facing
+	parts  map[core.Entity][]Part
+	facing map[core.Entity]Facing
 }
 
-func (s *source) Parts(e engine.Entity, buf []Part) ([]Part, Facing) {
+func (s *source) Parts(e core.Entity, buf []Part) ([]Part, Facing) {
 	return append(buf, s.parts[e]...), s.facing[e]
 }
 
@@ -284,31 +290,31 @@ func (s *source) Extent() float32 {
 // TestSectorParts checks offsets turned by facing, Near widened by the extent, the agent skipped, and hits in Near order then part order.
 func TestSectorParts(t *testing.T) {
 	var r engine.Registry
-	if err := engine.UseSpace(&r, func() engine.Space { return &plane{} }); err != nil {
+	if err := space.Use(r.Space(), func() core.Space { return &plane{} }); err != nil {
 		t.Fatal(err)
 	}
 	s, err := engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.dot]\n")}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dot, _ := engine.Lookup[engine.TemplateDef](s, "dot")
-	spawn := func(x, y float32) engine.Entity {
-		e, err := engine.Spawn(s, dot, engine.Point{X: x, Y: y})
+	dot, _ := content.Lookup[templates.TemplateDefinition](s.Content, "dot")
+	spawn := func(x, y float32) core.Entity {
+		e, err := s.Templates.Spawn(dot, core.Point{X: x, Y: y})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return e
 	}
 	agent, b, a := spawn(0, 0), spawn(1, 0.2), spawn(2.5, 0)
-	var tags [6]engine.Entity
+	var tags [6]core.Entity
 	for i := range tags {
 		tags[i] = spawn(100, 100)
 	}
-	if err := s.Step(engine.Input{}); err != nil {
+	if err := s.Step(core.Input{}); err != nil {
 		t.Fatal(err)
 	}
 	src := &source{
-		parts: map[engine.Entity][]Part{
+		parts: map[core.Entity][]Part{
 			agent: {{Entity: tags[0], Radius: 1}},
 			a: {
 				{Entity: tags[1], Radius: 0.3},                       // the centre, beyond reach
@@ -320,9 +326,9 @@ func TestSectorParts(t *testing.T) {
 				{Entity: tags[5], X: 0, Y: 1.4, Radius: 0.1},
 			},
 		},
-		facing: map[engine.Entity]Facing{a: {Cos: 0, Sin: 1}},
+		facing: map[core.Entity]Facing{a: {Cos: 0, Sin: 1}},
 	}
-	c := &engine.Ctx{Engine: s, Agent: agent, Intent: engine.Intent{Aim: engine.Point{X: 5}}}
+	c := &rules.Context{Environment: &s.Environment, Agent: agent, Intent: actions.Intent{Aim: core.Point{X: 5}}}
 	var q Query
 	got, err := q.ArcParts(c, src, 1.5, 90, nil)
 	if err != nil {
@@ -340,11 +346,11 @@ func TestSectorParts(t *testing.T) {
 	if got, err := q.ArcParts(c, src, -1, 90, got[:0]); err == nil || len(got) != 0 {
 		t.Fatalf("a negative reach gave %v, %v", got, err)
 	}
-	c.Intent.Aim = engine.Point{}
+	c.Intent.Aim = core.Point{}
 	if got, err := q.ArcParts(c, src, 1.5, 90, got[:0]); err != nil || len(got) != 0 {
 		t.Fatalf("aiming at the agent's own point gave %v, %v", got, err)
 	}
-	c.Intent.Aim = engine.Point{X: 5}
+	c.Intent.Aim = core.Point{X: 5}
 	got, _ = q.ArcParts(c, src, 1.5, 90, got[:0])
 	if n := testing.AllocsPerRun(100, func() { got, _ = q.ArcParts(c, src, 1.5, 90, got[:0]) }); n != 0 {
 		t.Fatalf("ArcParts allocates %v times once warm", n)
@@ -356,8 +362,8 @@ func TestGeometryDoesNotAllocate(t *testing.T) {
 	f := Facing{Cos: 0.6, Sin: 0.8}
 	n := testing.AllocsPerRun(100, func() {
 		s.HitsCircle(1, 1, 0.2)
-		s.HitsRect(1, 1, 0.2, 0.4, f)
-		CircleHitsRect(0, 0, 1, 1, 1, 0.2, 0.2, f)
+		s.HitsRectangle(1, 1, 0.2, 0.4, f)
+		CircleHitsRectangle(0, 0, 1, 1, 1, 0.2, 0.2, f)
 		f.Rotate(1, 2)
 	})
 	if n != 0 {

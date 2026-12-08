@@ -4,7 +4,7 @@ import (
 	"errors"
 	"math"
 
-	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 )
 
 // The tests here work in float64 and take and return float32. Every sum of products converts each product to float64 first, which the Go spec says rounds it, so no platform may fuse it into an FMA and decide a hit differently.
@@ -63,14 +63,14 @@ func clamp(v, h float64) float64 { return max(-h, min(h, v)) }
 
 // Sector is a closed circular sector in the plane: the points within reach of the apex whose direction from it is within half the arc of the aim. Build it with NewSector and reuse it for every test of one swing.
 type Sector struct {
-	apex            engine.Point
+	apex            core.Point
 	x, y, ux, uy, r float64
 	cosH, sinH      float64
 	full            bool
 }
 
 // NewSector returns the sector at apex (whose Z only the spatial query uses), aimed along (aimX, aimY) of any non-zero length, reaching reach metres over arc degrees; an arc of 360 or more is a disc. It returns an error for a non-finite apex, a zero or non-finite aim, or a negative or non-finite reach or arc.
-func NewSector(apex engine.Point, aimX, aimY, reach, arc float32) (Sector, error) {
+func NewSector(apex core.Point, aimX, aimY, reach, arc float32) (Sector, error) {
 	if !finite(apex.X) || !finite(apex.Y) {
 		return Sector{}, errors.New("shapes: the sector's apex is not finite")
 	}
@@ -97,7 +97,7 @@ func NewSector(apex engine.Point, aimX, aimY, reach, arc float32) (Sector, error
 func finite(v float32) bool { return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) }
 
 // Apex returns the point the sector was built at.
-func (s *Sector) Apex() engine.Point { return s.apex }
+func (s *Sector) Apex() core.Point { return s.apex }
 
 // Reach returns the sector's radius in metres.
 func (s *Sector) Reach() float32 { return float32(s.r) }
@@ -135,11 +135,11 @@ func (s *Sector) HitsCircle(cx, cy, r float32) bool {
 	// The centre is outside the arc's angle, so the nearest point of the sector is on one of its straight sides.
 	e1x, e1y, e2x, e2y := s.edges(1, 0)
 	r2 := rr * rr
-	return segDist2(dx, dy, e1x, e1y) <= r2 || segDist2(dx, dy, e2x, e2y) <= r2
+	return segmentDistanceSquared(dx, dy, e1x, e1y) <= r2 || segmentDistanceSquared(dx, dy, e2x, e2y) <= r2
 }
 
-// segDist2 is the squared distance from (px, py) to the segment from the origin to (bx, by).
-func segDist2(px, py, bx, by float64) float64 {
+// segmentDistanceSquared is the squared distance from (px, py) to the segment from the origin to (bx, by).
+func segmentDistanceSquared(px, py, bx, by float64) float64 {
 	t := 0.0
 	if bb := dot(bx, by, bx, by); bb > 0 {
 		t = max(0, min(1, dot(px, py, bx, by)/bb))
@@ -148,8 +148,8 @@ func segDist2(px, py, bx, by float64) float64 {
 	return dot(dx, dy, dx, dy)
 }
 
-// HitsRect reports whether the sector and the closed rectangle centred on (cx, cy) with half extents hx along f and hy across it overlap; false for a negative or NaN half extent.
-func (s *Sector) HitsRect(cx, cy, hx, hy float32, f Facing) bool {
+// HitsRectangle reports whether the sector and the closed rectangle centred on (cx, cy) with half extents hx along f and hy across it overlap; false for a negative or NaN half extent.
+func (s *Sector) HitsRectangle(cx, cy, hx, hy float32, f Facing) bool {
 	if !(hx >= 0) || !(hy >= 0) {
 		return false
 	}
@@ -172,7 +172,7 @@ func (s *Sector) HitsRect(cx, cy, hx, hy float32, f Facing) bool {
 		}
 	}
 	e1x, e1y, e2x, e2y := s.edges(c, sn)
-	if segBox(ax, ay, e1x, e1y, X, Y) || segBox(ax, ay, e2x, e2y, X, Y) {
+	if segmentBox(ax, ay, e1x, e1y, X, Y) || segmentBox(ax, ay, e2x, e2y, X, Y) {
 		return true
 	}
 	// The arc against each side of the rectangle: where the circle of reach meets the side's line, within the side and within the arc's angle.
@@ -198,8 +198,8 @@ func (s *Sector) HitsRect(cx, cy, hx, hy float32, f Facing) bool {
 	return false
 }
 
-// segBox reports whether the segment from (px, py) along (dx, dy) meets the closed box [-X, X] by [-Y, Y].
-func segBox(px, py, dx, dy, X, Y float64) bool {
+// segmentBox reports whether the segment from (px, py) along (dx, dy) meets the closed box [-X, X] by [-Y, Y].
+func segmentBox(px, py, dx, dy, X, Y float64) bool {
 	t0, t1 := 0.0, 1.0
 	for _, a := range [2][3]float64{{px, dx, X}, {py, dy, Y}} {
 		p, d, h := a[0], a[1], a[2]
@@ -231,8 +231,8 @@ func CircleHitsCircle(ax, ay, ar, bx, by, br float32) bool {
 	return dot(dx, dy, dx, dy) <= rs*rs
 }
 
-// CircleHitsRect reports whether the closed circle of radius r at (cx, cy) and the closed rectangle centred on (rx, ry) with half extents hx along f and hy across it overlap; false for a negative or NaN size.
-func CircleHitsRect(cx, cy, r, rx, ry, hx, hy float32, f Facing) bool {
+// CircleHitsRectangle reports whether the closed circle of radius r at (cx, cy) and the closed rectangle centred on (rx, ry) with half extents hx along f and hy across it overlap; false for a negative or NaN size.
+func CircleHitsRectangle(cx, cy, r, rx, ry, hx, hy float32, f Facing) bool {
 	if !(r >= 0) || !(hx >= 0) || !(hy >= 0) {
 		return false
 	}

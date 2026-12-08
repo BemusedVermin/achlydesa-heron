@@ -10,6 +10,11 @@ import (
 	"time"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
+	"github.com/BemusedVermin/achlydesa-heron/engine/content"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
+	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 	"github.com/BemusedVermin/achlydesa-heron/std/shapes"
 )
 
@@ -55,45 +60,45 @@ hitbox = { x = 0.5, y = 0.2, radius = 0.1 }
 // TestPartsFollowWithOffset checks that a bodiless part with a hitbox sits at its owner plus its offset turned by the owner's Facing, re-turned when the facing changes, and that one without a hitbox sits on its owner.
 func TestPartsFollowWithOffset(t *testing.T) {
 	var r engine.Registry
-	if _, err := Register(&r, testConfig, func(*engine.Engine, int32, int32, int32, []engine.Ref[Terrain]) {}); err != nil {
+	if _, err := Register(&r, testConfig, func(*content.Definitions, int32, int32, int32, []core.Reference[Terrain]) {}); err != nil {
 		t.Fatal(err)
 	}
 	s, err := engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte(offsetData)}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp, _ := From(s)
-	walker, _ := engine.Lookup[engine.TemplateDef](s, "walker")
-	w, err := engine.Spawn(s, walker, engine.Point{X: 1, Y: 2})
+	sp, _ := From(s.Space)
+	walker, _ := content.Lookup[templates.TemplateDefinition](s.Content, "walker")
+	w, err := s.Templates.Spawn(walker, core.Point{X: 1, Y: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	step := func() {
 		t.Helper()
-		if err := s.Step(engine.Input{}); err != nil {
+		if err := s.Step(core.Input{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	step()
-	var arm, tail engine.Entity
-	for e := range engine.Resources(s, w) {
-		if sp.Hitbox.Has(s, e) {
+	var arm, tail core.Entity
+	for e := range s.World.Resources(w) {
+		if sp.Hitbox.Has(s.World, e) {
 			arm = e
 		} else {
 			tail = e
 		}
 	}
 	step()
-	at := func(e engine.Entity) engine.Point { p, _ := sp.At(e); return p }
-	if got, want := at(arm), (engine.Point{X: 1.5, Y: 2.2}); got != want {
+	at := func(e core.Entity) core.Point { p, _ := sp.At(e); return p }
+	if got, want := at(arm), (core.Point{X: 1.5, Y: 2.2}); got != want {
 		t.Fatalf("arm facing +X at %+v, want %+v", got, want)
 	}
 	if at(tail) != at(w) {
 		t.Fatalf("tail at %+v, want on its owner at %+v", at(tail), at(w))
 	}
-	*sp.Facing.Get(s, w) = shapes.Facing{Cos: 0, Sin: 1}
+	*sp.Facing.Get(s.World, w) = shapes.Facing{Cos: 0, Sin: 1}
 	step()
-	if got, want := at(arm), (engine.Point{X: 0.8, Y: 2.5}); got != want {
+	if got, want := at(arm), (core.Point{X: 0.8, Y: 2.5}); got != want {
 		t.Fatalf("arm facing +Y at %+v, want %+v", got, want)
 	}
 	parts, f := sp.Parts(w, nil)
@@ -112,11 +117,11 @@ func TestPartsFollowWithOffset(t *testing.T) {
 func TestNearOrder(t *testing.T) {
 	w := newWander(t, 8)
 	w.step(t, 120)
-	all := w.sp.Near(engine.Point{}, 1e6, nil)
+	all := w.sp.Near(core.Point{}, 1e6, nil)
 	rng := rand.New(rand.NewPCG(8, 8))
-	var got, want []engine.Entity
+	var got, want []core.Entity
 	for range 200 {
-		p := engine.Point{X: rng.Float32()*80 - 40, Y: rng.Float32()*80 - 40}
+		p := core.Point{X: rng.Float32()*80 - 40, Y: rng.Float32()*80 - 40}
 		radius := rng.Float32() * 6
 		got = w.sp.Near(p, radius, got[:0])
 		want = want[:0]
@@ -190,7 +195,7 @@ type brawl struct {
 	h      Handles
 	sp     *Space
 	s      *engine.Engine
-	bodies []engine.Entity
+	bodies []core.Entity
 	q      shapes.Query
 	hits   []shapes.Hit
 	count  int
@@ -206,14 +211,14 @@ func (b *brawl) register(tb testing.TB) *engine.Registry {
 	if b.h, err = Register(r, testConfig, wanderGenerate); err != nil {
 		tb.Fatal(err)
 	}
-	err = engine.Policy(r, "brawl", func(c *engine.Ctx, buf []engine.Intent) []engine.Intent {
-		st := b.h.Steer.Get(c.Engine, c.Agent)
+	err = rules.Policy(r.Rules(), "brawl", func(c *rules.Context, buf []actions.Intent) []actions.Intent {
+		st := b.h.Steer.Get(c.World, c.Agent)
 		if st != nil && ((st.X == 0 && st.Y == 0) || c.Rand.IntN(120) == 0) {
 			a := c.Rand.Float64() * 2 * math.Pi
 			st.X, st.Y = float32(math.Cos(a)), float32(math.Sin(a))
 		}
-		f := b.h.Facing.Get(c.Engine, c.Agent)
-		sp, ok := From(c.Engine)
+		f := b.h.Facing.Get(c.World, c.Agent)
+		sp, ok := From(c.Space)
 		if st == nil || f == nil || !ok {
 			return buf
 		}
@@ -250,9 +255,9 @@ func newBrawlWith(tb testing.TB, seed uint64, solid bool) *brawl {
 	if b.s, err = engine.Load(r, brawlFS(), seed); err != nil {
 		tb.Fatal(err)
 	}
-	b.sp, _ = From(b.s)
-	tmpl, _ := engine.Lookup[engine.TemplateDef](b.s, "brawler")
-	solidTmpl, _ := engine.Lookup[engine.TemplateDef](b.s, "solid_brawler")
+	b.sp, _ = From(b.s.Space)
+	tmpl, _ := content.Lookup[templates.TemplateDefinition](b.s.Content, "brawler")
+	solidTmpl, _ := content.Lookup[templates.TemplateDefinition](b.s.Content, "solid_brawler")
 	setup := rand.New(rand.NewPCG(seed, 1))
 	for len(b.bodies) < wanderBodies {
 		q, r := setup.Int32N(2*wanderArena+1)-wanderArena, setup.Int32N(2*wanderArena+1)-wanderArena
@@ -264,7 +269,7 @@ func newBrawlWith(tb testing.TB, seed uint64, solid bool) *brawl {
 		if solid && len(b.bodies)%solidEvery == 0 {
 			t = solidTmpl
 		}
-		e, err := engine.Spawn(b.s, t, engine.Point{X: x, Y: y})
+		e, err := b.s.Templates.Spawn(t, core.Point{X: x, Y: y})
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -276,7 +281,7 @@ func newBrawlWith(tb testing.TB, seed uint64, solid bool) *brawl {
 func (b *brawl) step(tb testing.TB, n int) {
 	tb.Helper()
 	for range n {
-		if err := b.s.Step(engine.Input{}); err != nil {
+		if err := b.s.Step(core.Input{}); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -284,7 +289,7 @@ func (b *brawl) step(tb testing.TB, n int) {
 
 func (b *brawl) hashes(tb testing.TB) [2]uint64 {
 	tb.Helper()
-	sh, _ := b.s.SpaceHash()
+	sh, _ := b.s.Space.Hash()
 	return [2]uint64{b.s.Hash(), sh}
 }
 
@@ -304,7 +309,7 @@ func testBrawlSaveResume(t *testing.T, solid bool) {
 		if len(parts) != 4 {
 			t.Fatalf("a brawler has %d parts, want 4", len(parts))
 		}
-		engine.Despawn(b.s, parts[1].Entity) // the arm, so the shield moves into its place
+		b.s.World.Despawn(parts[1].Entity) // the arm, so the shield moves into its place
 	}
 	b.step(t, 200)
 	if b.count == 0 {
@@ -315,7 +320,7 @@ func testBrawlSaveResume(t *testing.T, solid bool) {
 		t.Fatal(err)
 	}
 	saved := b.hashes(t)
-	order := func(sp *Space) (out []engine.Entity) {
+	order := func(sp *Space) (out []core.Entity) {
 		for _, e := range b.bodies {
 			parts, _ = sp.Parts(e, parts[:0])
 			for _, p := range parts {
@@ -334,7 +339,7 @@ func testBrawlSaveResume(t *testing.T, solid bool) {
 	if v.s, err = engine.Resume(r, brawlFS(), &save); err != nil {
 		t.Fatal(err)
 	}
-	v.sp, _ = From(v.s)
+	v.sp, _ = From(v.s.Space)
 	if got := v.hashes(t); got != saved {
 		t.Fatalf("resumed hashes %x, saved %x", got, saved)
 	}
@@ -358,7 +363,7 @@ func TestBrawlNoAllocPerTick(t *testing.T) {
 		b := newBrawlWith(t, 1, solid)
 		b.step(t, wanderWarmup)
 		var err error
-		allocs := testing.AllocsPerRun(200, func() { err = b.s.Step(engine.Input{}) })
+		allocs := testing.AllocsPerRun(200, func() { err = b.s.Step(core.Input{}) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -389,7 +394,7 @@ func benchBrawl(b *testing.B, solid bool) {
 			b.StopTimer()
 		}
 		t0 := benchNow()
-		if err := w.s.Step(engine.Input{}); err != nil {
+		if err := w.s.Step(core.Input{}); err != nil {
 			b.Fatal(err)
 		}
 		durs[i] = time.Duration(benchNow() - t0)

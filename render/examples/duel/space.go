@@ -4,38 +4,39 @@ import (
 	"encoding/json"
 	"math"
 
-	engine "github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/space"
 )
 
-// flatOf returns the engine's own flatSpace instance.
-func flatOf(s *engine.Engine) *flatSpace {
-	f, _ := s.Space().(*flatSpace)
+// flatOf returns the flatSpace instance of a space host.
+func flatOf(host *space.Host) *flatSpace {
+	f, _ := space.As[*flatSpace](host)
 	return f
 }
 
 type flatSpace struct {
-	entities []engine.Entity
-	points   []engine.Point
+	entities []core.Entity
+	points   []core.Point
 	queries  uint64
 }
 
-func (f *flatSpace) At(e engine.Entity) (engine.Point, bool) {
+func (f *flatSpace) At(e core.Entity) (core.Point, bool) {
 	for i, other := range f.entities {
 		if other == e {
 			return f.points[i], true
 		}
 	}
-	return engine.Point{}, false
+	return core.Point{}, false
 }
 
-func (f *flatSpace) Place(e engine.Entity, p engine.Point) {
+func (f *flatSpace) Place(e core.Entity, p core.Point) {
 	f.entities = append(f.entities, e)
 	f.points = append(f.points, p)
 }
 
 func (f *flatSpace) SpaceQueries() uint64 { return f.queries }
 
-func (f *flatSpace) Near(p engine.Point, radius float32, buf []engine.Entity) []engine.Entity {
+func (f *flatSpace) Near(p core.Point, radius float32, buf []core.Entity) []core.Entity {
 	f.queries++
 	for i, e := range f.entities {
 		if distance(p, f.points[i]) <= radius {
@@ -45,19 +46,19 @@ func (f *flatSpace) Near(p engine.Point, radius float32, buf []engine.Entity) []
 	return buf
 }
 
-func (f *flatSpace) Distance(a, b engine.Point) float32 {
+func (f *flatSpace) Distance(a, b core.Point) float32 {
 	f.queries++
 	return distance(a, b)
 }
 
-func distance(a, b engine.Point) float32 {
+func distance(a, b core.Point) float32 {
 	dx, dy, dz := float64(a.X-b.X), float64(a.Y-b.Y), float64(a.Z-b.Z)
 	return float32(math.Sqrt(dx*dx + dy*dy + dz*dz))
 }
 
 type flatSnapshot struct {
-	Entities []engine.Entity
-	Points   []engine.Point
+	Entities []core.Entity
+	Points   []core.Point
 }
 
 func (f *flatSpace) Snapshot() ([]byte, error) {
@@ -73,12 +74,12 @@ func (f *flatSpace) Restore(data []byte) error {
 	return nil
 }
 
-func (f *flatSpace) CellAt(engine.Point) engine.Cell { f.queries++; return 0 }
+func (f *flatSpace) CellAt(core.Point) core.Cell { f.queries++; return 0 }
 
 // Center returns the origin: the flat space has a single cell.
-func (f *flatSpace) Center(engine.Cell) engine.Point { return engine.Point{} }
-func (f *flatSpace) Neighbors(_ engine.Cell, buf []engine.Step) []engine.Step {
+func (f *flatSpace) Center(core.Cell) core.Point { return core.Point{} }
+func (f *flatSpace) Neighbors(_ core.Cell, buf []core.Step) []core.Step {
 	f.queries++
 	return buf
 }
-func (f *flatSpace) Visible(_, _ engine.Point) bool { f.queries++; return true }
+func (f *flatSpace) Visible(_, _ core.Point) bool { f.queries++; return true }

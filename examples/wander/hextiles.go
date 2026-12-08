@@ -6,6 +6,7 @@ import (
 	"math"
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/std/hexspace"
 	"github.com/hajimehoshi/ebiten/v2"
 )
@@ -74,7 +75,7 @@ type tileBatch struct {
 
 // tileChoice is how one terrain ref is drawn this frame: into tile batch batch with source points u, v, or, when batch is negative, as flag fill kind.
 type tileChoice struct {
-	ref   engine.Ref[hexspace.Terrain]
+	ref   core.Reference[hexspace.Terrain]
 	batch int
 	kind  int
 	u, v  [7]float32
@@ -116,7 +117,7 @@ func (ts *tileState) batchFor(img *ebiten.Image) int {
 }
 
 // lookup returns the choice already made for ref this frame, if any.
-func (ts *tileState) lookup(ref engine.Ref[hexspace.Terrain]) *tileChoice {
+func (ts *tileState) lookup(ref core.Reference[hexspace.Terrain]) *tileChoice {
 	if ts.last >= 0 && ts.choices[ts.last].ref == ref {
 		return &ts.choices[ts.last]
 	}
@@ -130,7 +131,7 @@ func (ts *tileState) lookup(ref engine.Ref[hexspace.Terrain]) *tileChoice {
 }
 
 // chooseTile returns how cells of ref are drawn this frame, asking TerrainTile (when textured) once per ref per frame.
-func (v *hexView) chooseTile(s *engine.Engine, ref engine.Ref[hexspace.Terrain], g hexGeom, textured bool) *tileChoice {
+func (v *hexView) chooseTile(s *engine.Engine, ref core.Reference[hexspace.Terrain], g hexGeom, textured bool) *tileChoice {
 	ts := &v.tiles
 	if c := ts.lookup(ref); c != nil {
 		return c
