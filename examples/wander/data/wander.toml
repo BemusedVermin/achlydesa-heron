@@ -1,0 +1,12 @@
+[terrain.floor]
+
+[terrain.rock]
+solid = true
+
+[terrain.stairs]
+connects_layers = true
+
+[template.wanderer]
+policy = "wander"
+body   = { radius = 0.3 }
+steer  = { speed = 1.4 }

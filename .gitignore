@@ -1,0 +1,31 @@
+# Built binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Profiles and coverage
+*.prof
+*.pprof
+*.trace
+coverage.*
+cover.out
+
+# Local scratch and benchmark output
+bench.txt
+*.log
+tmp/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Claude Code local settings
+.claude/settings.local.json

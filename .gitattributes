@@ -1,0 +1,28 @@
+# Normalise line endings to LF in the repository
+* text=auto eol=lf
+
+# Source and data are always LF, whatever the platform
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.work text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+justfile text eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ogg binary
+*.wav binary
+*.ttf binary
+*.otf binary
+
+# Keep generated dependency checksums out of diffs and language stats
+*.sum -diff
+go.work.sum -diff linguist-generated
+
+# Go language stats
+*.go linguist-language=Go

@@ -1,0 +1,44 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: engine and std
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+      - uses: extractions/setup-just@v2
+      - name: gofmt
+        run: test -z "$(gofmt -l engine std render examples)"
+      - run: just check-engine
+      - run: just check-std
+
+  viewer:
+    name: render and examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+      - uses: extractions/setup-just@v2
+      - name: Ebitengine system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libc6-dev libgl1-mesa-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev libxxf86vm-dev libasound2-dev pkg-config xvfb
+      - name: build and vet
+        run: |
+          cd render && go build ./... && go vet ./...
+          cd ../examples/wander && go build ./... && go vet ./...
+      - name: tests under a virtual display
+        run: xvfb-run -a sh -c 'just check-render check-examples'

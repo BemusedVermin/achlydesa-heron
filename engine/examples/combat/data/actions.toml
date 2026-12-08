@@ -1,0 +1,13 @@
+[action.strike]
+check = { use = "in_reach", reach = 1.2 }
+claim = { use = "free_arm" }
+
+[[action.strike.phase]] # wind-up
+ticks = 18
+
+[[action.strike.phase]] # active
+ticks = 4
+every = [ { use = "arc_hit", reach = 1.2, force = 12 } ]
+
+[[action.strike.phase]] # recovery
+ticks = 22

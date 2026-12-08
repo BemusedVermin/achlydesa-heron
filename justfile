@@ -1,0 +1,39 @@
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+
+default: check
+
+# Build, vet and test every module in the workspace.
+check: check-engine check-std check-render check-examples
+
+[working-directory('engine')]
+check-engine:
+    go build ./...
+    go vet ./...
+    go test -count=1 ./...
+
+[working-directory('std')]
+check-std:
+    go build ./...
+    go vet ./...
+    go test -count=1 ./...
+
+[working-directory('render')]
+check-render:
+    go build ./...
+    go vet ./...
+    go test -count=1 ./...
+
+[working-directory('examples/wander')]
+check-examples:
+    go build ./...
+    go vet ./...
+    go test -count=1 ./...
+
+# Run the stress and worst-case benchmarks (report-only).
+[working-directory('engine')]
+bench:
+    go test -run '^$' -bench . -benchmem ./bench
+
+# List files that gofmt would change, across all modules.
+fmt:
+    gofmt -l engine std render examples

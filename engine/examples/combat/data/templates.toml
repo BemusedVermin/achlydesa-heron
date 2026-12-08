@@ -1,0 +1,15 @@
+[template.walker]
+policy    = "duel"
+integrity = { value = 40, max = 40 }
+duelist   = { strike = "strike" }
+
+[[template.walker.child]]
+template = "walker_arm"
+relate   = "resource_of"
+
+[[template.walker.child]]
+template = "walker_arm"
+relate   = "resource_of"
+
+[template.walker_arm]
+limb = { arm = true }

@@ -1,0 +1,591 @@
+// Package hexspace is a hex-and-depth space: axial hex cells on stacked depth layers, laid out by a game's Config, with motion, terrain collision and parts that follow their owners.
+package hexspace
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+
+	"github.com/BemusedVermin/achlydesa-heron/engine"
+)
+
+// Position is where an entity is; Z is its layer.
+type Position struct{ p engine.Point }
+
+// Point returns the position.
+func (p *Position) Point() engine.Point { return p.p }
+
+// Body is the circle an entity occupies for terrain collision.
+type Body struct{ radius float32 }
+
+// Radius returns the body's radius in metres.
+func (b *Body) Radius() float32 { return b.radius }
+
+// UnmarshalTOML decodes { radius = metres } from a template.
+func (b *Body) UnmarshalTOML(v any) error {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return fmt.Errorf("hexspace: body must be a table, got %T", v)
+	}
+	for k, x := range m {
+		if k != "radius" {
+			return fmt.Errorf("hexspace: body has unknown field %q", k)
+		}
+		f, ok := number(x)
+		if !ok || f < 0 {
+			return fmt.Errorf("hexspace: body radius must be a non-negative number, got %v", x)
+		}
+		b.radius = float32(f)
+	}
+	return nil
+}
+
+func number(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int64:
+		return float64(x), true
+	}
+	return 0, false
+}
+
+// Steer is the movement an entity wants, written by policies and effects: a direction in the plane and a speed in metres per second.
+type Steer struct {
+	X     float32 `toml:"x"`
+	Y     float32 `toml:"y"`
+	Speed float32 `toml:"speed"`
+}
+
+// Terrain is a terrain type decoded from a [terrain.<name>] section.
+type Terrain struct {
+	Solid          bool `toml:"solid"`
+	ConnectsLayers bool `toml:"connects_layers"`
+}
+
+const (
+	flagSolid uint8 = 1 << iota
+	flagConnects
+)
+
+// ChunkCoord names a loaded chunk: its layer and chunk coordinates; it holds the axial cells (CQ*ChunkSize+col, CR*ChunkSize+row).
+type ChunkCoord struct{ Layer, CQ, CR int32 }
+
+type placement struct {
+	E engine.Entity
+	P engine.Point
+}
+
+// Handles holds hexspace's component tables, which are registry-wide and the same for every engine, and the Config they were registered with.
+type Handles struct {
+	Position engine.Table[Position] // read-only outside this package: read methods only, never Add or Remove
+	Body     engine.Table[Body]     // read-only outside this package
+	Steer    engine.Table[Steer]    // an input component that policies and effects write directly
+	cfg      Config
+}
+
+// Config returns the layout the space was registered with.
+func (h Handles) Config() Config { return h.cfg }
+
+// Space is one engine's hex-and-depth space instance; each engine gets its own from Load or Resume, reached with From.
+type Space struct {
+	Handles
+
+	g        geom
+	generate func(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[Terrain])
+	eng      *engine.Engine
+	chunks   map[ChunkCoord][]uint16
+	restored []ChunkCoord // chunks loaded at Save, which Bind regenerates
+	last     []uint16
+	lastKey  ChunkCoord
+	scratch  []engine.Ref[Terrain]
+	palette  []engine.Ref[Terrain]
+	flags    []uint8
+	index    index
+	queries  uint64
+}
+
+// Register validates cfg, registers hexspace's components, terrain definitions and systems, and makes every engine Load or Resume builds get its own Space; generate fills a chunk's cells, indexed row*ChunkSize+column, for the layer and chunk coordinates given, looking terrain up in the engine, and must depend only on its arguments and the definitions.
+func Register(r *engine.Registry, cfg Config, generate func(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[Terrain])) (Handles, error) {
+	if err := cfg.Validate(); err != nil {
+		return Handles{}, err
+	}
+	if generate == nil {
+		return Handles{}, errors.New("hexspace: a chunk generator is required")
+	}
+	h := Handles{cfg: cfg}
+	var err error
+	if h.Position, err = engine.Component[Position](r, "position"); err != nil {
+		return Handles{}, err
+	}
+	if h.Body, err = engine.Component[Body](r, "body"); err != nil {
+		return Handles{}, err
+	}
+	if h.Steer, err = engine.Component[Steer](r, "steer"); err != nil {
+		return Handles{}, err
+	}
+	if err := engine.Defs[Terrain](r, "terrain"); err != nil {
+		return Handles{}, err
+	}
+	motion := func(s *engine.Engine, _ *rand.Rand) {
+		if sp, ok := From(s); ok {
+			sp.motion(s)
+		}
+	}
+	if err := engine.System(r, "hexspace.motion", engine.Begin, nil, motion); err != nil {
+		return Handles{}, err
+	}
+	reindex := func(s *engine.Engine, _ *rand.Rand) {
+		if sp, ok := From(s); ok {
+			sp.reindex(s)
+		}
+	}
+	if err := engine.System(r, "hexspace.index", engine.Begin, nil, reindex); err != nil {
+		return Handles{}, err
+	}
+	if err := engine.UseSpace(r, func() engine.Space { return newSpace(h, generate) }); err != nil {
+		return Handles{}, err
+	}
+	return h, nil
+}
+
+func newSpace(h Handles, generate func(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[Terrain])) *Space {
+	n := int(h.cfg.ChunkSize)
+	sp := &Space{Handles: h, g: newGeom(h.cfg), generate: generate, scratch: make([]engine.Ref[Terrain], n*n)}
+	sp.index.g = &sp.g
+	sp.reset()
+	return sp
+}
+
+// From returns the engine's hexspace instance; false if its space is not one.
+func From(s *engine.Engine) (*Space, bool) {
+	if s == nil {
+		return nil, false
+	}
+	sp, ok := s.Space().(*Space)
+	return sp, ok
+}
+
+// Bind keeps the engine, reads the terrain definitions and regenerates the chunks a restored snapshot had loaded, so placement and terrain queries work from the end of Load or Resume (engine.Binder).
+func (sp *Space) Bind(s *engine.Engine) error {
+	if s == nil {
+		return errors.New("hexspace: Bind needs an engine")
+	}
+	sp.eng = s
+	sp.refreshFlags()
+	for _, k := range sp.restored {
+		sp.generateChunk(k)
+	}
+	sp.restored = nil
+	return nil
+}
+
+func (sp *Space) reset() {
+	sp.eng = nil
+	sp.chunks = map[ChunkCoord][]uint16{}
+	sp.restored = nil
+	sp.last = nil
+	sp.palette = append(sp.palette[:0], engine.Ref[Terrain]{})
+	sp.flags = append(sp.flags[:0], 0)
+}
+
+func terrainFlags(t *Terrain) uint8 {
+	var f uint8
+	if t == nil {
+		return f
+	}
+	if t.Solid {
+		f |= flagSolid
+	}
+	if t.ConnectsLayers {
+		f |= flagConnects
+	}
+	return f
+}
+
+// refreshFlags rereads every known terrain, so a Reload's changes apply from the next tick.
+func (sp *Space) refreshFlags() {
+	if sp.eng == nil {
+		return
+	}
+	for i, ref := range sp.palette {
+		sp.flags[i] = terrainFlags(engine.Def(sp.eng, ref))
+	}
+}
+
+// cell returns the chunk holding (q, r) on a layer, generating it if needed, and the cell's index in it.
+func (sp *Space) cell(q, r, layer int32) ([]uint16, int) {
+	n := sp.g.n
+	key := ChunkCoord{Layer: layer, CQ: floorDiv(q, n), CR: floorDiv(r, n)}
+	c := sp.last
+	if c == nil || key != sp.lastKey {
+		c = sp.chunks[key]
+		if c == nil {
+			c = sp.generateChunk(key)
+		}
+		sp.last, sp.lastKey = c, key
+	}
+	nn := int(n)
+	return c, (int(r)-int(key.CR)*nn)*nn + int(q) - int(key.CQ)*nn
+}
+
+func (sp *Space) flagsAt(q, r, layer int32) uint8 {
+	c, i := sp.cell(q, r, layer)
+	return sp.flags[c[i]]
+}
+
+func (sp *Space) generateChunk(key ChunkCoord) []uint16 {
+	clear(sp.scratch)
+	sp.generate(sp.eng, key.Layer, key.CQ, key.CR, sp.scratch)
+	c := make([]uint16, len(sp.scratch))
+	var prev engine.Ref[Terrain]
+	var idx uint16
+	for i, ref := range sp.scratch {
+		if i == 0 || ref != prev {
+			idx, prev = sp.paletteIndex(ref), ref
+		}
+		c[i] = idx
+	}
+	sp.chunks[key] = c
+	return c
+}
+
+// MaxTerrains is how many distinct terrain references the space keeps apart; a chunk cell with a further one reads as open ground.
+const MaxTerrains = math.MaxUint16
+
+func (sp *Space) paletteIndex(ref engine.Ref[Terrain]) uint16 {
+	for i, p := range sp.palette {
+		if p == ref {
+			return uint16(i)
+		}
+	}
+	if len(sp.palette) > MaxTerrains {
+		return 0
+	}
+	sp.palette = append(sp.palette, ref)
+	var f uint8
+	if sp.eng != nil {
+		f = terrainFlags(engine.Def(sp.eng, ref))
+	}
+	sp.flags = append(sp.flags, f)
+	return uint16(len(sp.palette) - 1)
+}
+
+func (sp *Space) solid(q, r, layer int32) bool { return sp.flagsAt(q, r, layer)&flagSolid != 0 }
+
+// TerrainAt returns the terrain of axial cell (q, r) on a layer if its chunk is loaded, else the zero Ref (open ground); a pure read for viewers and tools that never loads a chunk, and is not counted in SpaceQueries.
+func (sp *Space) TerrainAt(q, r, layer int32) engine.Ref[Terrain] {
+	n := sp.g.n
+	key := ChunkCoord{Layer: layer, CQ: floorDiv(q, n), CR: floorDiv(r, n)}
+	c := sp.chunks[key]
+	if c == nil {
+		return engine.Ref[Terrain]{}
+	}
+	nn := int(n)
+	return sp.palette[c[(int(r)-int(key.CR)*nn)*nn+int(q)-int(key.CQ)*nn]]
+}
+
+// GenerateTerrainAt returns the terrain of axial cell (q, r) on a layer, generating its chunk if needed; for simulation code only, since loading a chunk changes Hash. Not counted in SpaceQueries.
+func (sp *Space) GenerateTerrainAt(q, r, layer int32) engine.Ref[Terrain] {
+	c, i := sp.cell(q, r, layer)
+	return sp.palette[c[i]]
+}
+
+// LoadedChunks appends the chunks generated so far to buf, ordered by layer, then CR, then CQ; a pure read.
+func (sp *Space) LoadedChunks(buf []ChunkCoord) []ChunkCoord {
+	n := len(buf)
+	for k := range sp.chunks {
+		buf = append(buf, k)
+	}
+	slices.SortFunc(buf[n:], func(a, b ChunkCoord) int {
+		return cmp.Or(cmp.Compare(a.Layer, b.Layer), cmp.Compare(a.CR, b.CR), cmp.Compare(a.CQ, b.CQ))
+	})
+	return buf
+}
+
+// CellCenter returns the centre of axial cell (q, r) in metres in the plane; a layer's Z is its index.
+func (sp *Space) CellCenter(q, r int32) (x, y float32) { return sp.g.center(q, r) }
+
+// Center returns the point a cell is centred on, with Z its layer.
+func (sp *Space) Center(c engine.Cell) engine.Point {
+	q, r, l := unpack(c)
+	x, y := sp.g.center(q, r)
+	return engine.Point{X: x, Y: y, Z: float32(l)}
+}
+
+// Cell packs axial cell (q, r) on a layer into an engine.Cell, or returns an error if a coordinate is outside MinCoord..MaxCoord or MinLayer..MaxLayer.
+func Cell(q, r, layer int32) (engine.Cell, error) {
+	if q < MinCoord || q > MaxCoord || r < MinCoord || r > MaxCoord || layer < MinLayer || layer > MaxLayer {
+		return 0, fmt.Errorf("hexspace: cell (%d, %d) on layer %d is outside the packable range", q, r, layer)
+	}
+	return pack(q, r, layer), nil
+}
+
+// Coords unpacks a cell made by this package into its axial coordinates and layer.
+func Coords(c engine.Cell) (q, r, layer int32) { return unpack(c) }
+
+// Place sets the position of an entity being spawned, adding Position if it has none, so it is there by the end of the spawning commit; Z is rounded to a layer. It does nothing before Bind, which the engine always calls first.
+func (sp *Space) Place(e engine.Entity, p engine.Point) {
+	if sp.eng == nil {
+		return
+	}
+	p.Z = float32(layerOf(p.Z))
+	if pos := sp.Position.Get(sp.eng, e); pos != nil {
+		pos.p = p
+		return
+	}
+	_ = sp.Position.Add(sp.eng, e, Position{p: p}) // only fails on a core table
+}
+
+// SpaceQueries returns how many Near, CellAt, Neighbors, Distance and Visible calls the space has answered.
+func (sp *Space) SpaceQueries() uint64 { return sp.queries }
+
+// At returns an entity's current Position; false if it has none or the space is not bound yet.
+func (sp *Space) At(e engine.Entity) (engine.Point, bool) {
+	if sp.eng == nil {
+		return engine.Point{}, false
+	}
+	p := sp.Position.Get(sp.eng, e)
+	if p == nil {
+		return engine.Point{}, false
+	}
+	return p.p, true
+}
+
+// Near appends the entities whose indexed position is within radius of p.
+func (sp *Space) Near(p engine.Point, radius float32, buf []engine.Entity) []engine.Entity {
+	sp.queries++
+	return sp.index.near(p, radius, buf)
+}
+
+// CellAt returns the cell containing p.
+func (sp *Space) CellAt(p engine.Point) engine.Cell {
+	sp.queries++
+	q, r := sp.g.cellOf(p.X, p.Y)
+	return pack(q, r, layerOf(p.Z))
+}
+
+// Neighbors appends the moves from c: the six adjacent open cells on its layer, and the open cells above and below if c connects layers.
+func (sp *Space) Neighbors(c engine.Cell, buf []engine.Step) []engine.Step {
+	sp.queries++
+	q, r, l := unpack(c)
+	f := sp.flagsAt(q, r, l)
+	if f&flagSolid != 0 {
+		return buf
+	}
+	for _, d := range directions {
+		if !sp.solid(q+d[0], r+d[1], l) {
+			buf = append(buf, engine.Step{To: pack(q+d[0], r+d[1], l), Cost: sp.cfg.CellSize})
+		}
+	}
+	if f&flagConnects != 0 {
+		for _, dl := range [2]int32{-1, 1} {
+			if !sp.solid(q, r, l+dl) {
+				buf = append(buf, engine.Step{To: pack(q, r, l+dl), Cost: sp.cfg.LayerSpacing})
+			}
+		}
+	}
+	return buf
+}
+
+// Distance returns the distance in metres between two points, counting layers LayerSpacing apart.
+func (sp *Space) Distance(a, b engine.Point) float32 {
+	sp.queries++
+	return sp.g.distance(a, b)
+}
+
+// Visible reports whether from and to are on one layer with no solid cell strictly between their cells.
+func (sp *Space) Visible(from, to engine.Point) bool {
+	sp.queries++
+	l := layerOf(from.Z)
+	if l != layerOf(to.Z) {
+		return false
+	}
+	fq, fr := sp.g.cellOf(from.X, from.Y)
+	tq, tr := sp.g.cellOf(to.X, to.Y)
+	n := 2 * hexDist(tq-fq, tr-fr)
+	for i := int32(1); i < n; i++ {
+		t := float32(i) / float32(n)
+		q, r := sp.g.cellOf(from.X+(to.X-from.X)*t, from.Y+(to.Y-from.Y)*t)
+		if (q == fq && r == fr) || (q == tq && r == tr) {
+			continue
+		}
+		if sp.solid(q, r, l) {
+			return false
+		}
+	}
+	return true
+}
+
+func (sp *Space) blocked(x, y float32, layer int32, radius float32) bool {
+	g := &sp.g
+	q, r := g.cellOf(x, y)
+	reach := float64(radius) + g.circum
+	k := int32((reach+g.circum)/g.rowStep) + 1
+	for dq := -k; dq <= k; dq++ {
+		for dr := max(-k, -dq-k); dr <= min(k, -dq+k); dr++ {
+			cx, cy := g.center(q+dq, r+dr)
+			ox, oy := float64(x-cx), float64(y-cy)
+			if ox*ox+oy*oy > reach*reach || !sp.solid(q+dq, r+dr, layer) {
+				continue
+			}
+			if g.sdf(ox, oy) < float64(radius) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (sp *Space) motion(s *engine.Engine) {
+	sp.refreshFlags()
+	for _, row := range engine.Query3(s, sp.Position, sp.Body, sp.Steer) {
+		st := row.C
+		if st.Speed <= 0 || (st.X == 0 && st.Y == 0) {
+			continue
+		}
+		pos := &row.A.p
+		step := st.Speed / sp.cfg.TicksPerSecond / float32(hypot(st.X, st.Y))
+		nx, ny := pos.X+st.X*step, pos.Y+st.Y*step
+		if !sp.blocked(nx, ny, layerOf(pos.Z), row.B.radius) {
+			pos.X, pos.Y = nx, ny
+		}
+	}
+	for e, pos := range engine.Query1(s, sp.Position) {
+		if sp.Body.Has(s, e) {
+			continue // a part with a Body moves itself
+		}
+		if at, ok := sp.anchor(s, e); ok {
+			pos.p = at
+		}
+	}
+}
+
+// anchor returns where a bodiless part sits: the position of the first owner up e's resource_of chain that has a Body, else of the topmost owner with a Position; false if no owner has a position or the chain loops.
+func (sp *Space) anchor(s *engine.Engine, e engine.Entity) (engine.Point, bool) {
+	var at engine.Point
+	found := false
+	mark, lap, steps := e, 1, 0 // Brent's cycle check: mark jumps ahead at doubling lap lengths
+	for o := engine.Core.ResourceOf.Target(s, e); !o.IsZero(); o = engine.Core.ResourceOf.Target(s, o) {
+		if o == mark {
+			return engine.Point{}, false
+		}
+		if p := sp.Position.Get(s, o); p != nil {
+			at, found = p.p, true
+			if sp.Body.Has(s, o) {
+				return at, true
+			}
+		}
+		if steps++; steps == lap {
+			mark, lap, steps = o, 2*lap, 0
+		}
+	}
+	return at, found
+}
+
+func (sp *Space) reindex(s *engine.Engine) {
+	ix := &sp.index
+	ix.ents, ix.pts = ix.ents[:0], ix.pts[:0]
+	for e, p := range engine.Query1(s, sp.Position) {
+		ix.ents = append(ix.ents, e)
+		ix.pts = append(ix.pts, p.p)
+	}
+	ix.build()
+}
+
+type snapshot struct {
+	Index  []placement
+	Chunks []ChunkCoord
+}
+
+// Snapshot returns the spatial index as of its last pass and which chunks are loaded, for Save; positions themselves are saved by the engine.
+func (sp *Space) Snapshot() ([]byte, error) {
+	var snap snapshot
+	for i, e := range sp.index.ents {
+		if !e.IsZero() {
+			snap.Index = append(snap.Index, placement{E: e, P: sp.index.pts[i]})
+		}
+	}
+	snap.Chunks = sp.LoadedChunks(nil)
+	return json.Marshal(snap)
+}
+
+// Restore rebuilds the spatial index from what Snapshot returned and drops every chunk; it needs no definitions, since Bind, which the engine calls after it, regenerates the chunks that were loaded at Save.
+func (sp *Space) Restore(data []byte) error {
+	var snap snapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return fmt.Errorf("hexspace: restoring: %w", err)
+	}
+	sp.reset()
+	ix := &sp.index
+	ix.ents, ix.pts = ix.ents[:0], ix.pts[:0]
+	for _, pl := range snap.Index {
+		ix.ents = append(ix.ents, pl.E)
+		ix.pts = append(ix.pts, pl.P)
+	}
+	ix.build()
+	sp.restored = snap.Chunks
+	return nil
+}
+
+// Forget drops a despawned entity from the spatial index, so Near stops finding it at once (engine.Forgetter); it assumes e's components are still readable, as the engine calls it before removing them.
+func (sp *Space) Forget(e engine.Entity) {
+	if sp.eng == nil {
+		return
+	}
+	if p := sp.Position.Get(sp.eng, e); p != nil {
+		sp.index.forget(e, p.p)
+	}
+}
+
+// Hash returns a hash of the loaded chunks' terrain, by definition name, and of the spatial index in order (engine.Hasher); viewer reads never change it, and entities are hashed by String, which is debug-grade.
+func (sp *Space) Hash() uint64 {
+	keys := sp.LoadedChunks(nil)
+	names := make([]uint64, len(sp.palette))
+	for i, ref := range sp.palette {
+		if sp.eng != nil && i > 0 {
+			names[i] = hashString(fnvOffset, engine.DefName(sp.eng, ref))
+		}
+	}
+	h := uint64(fnvOffset)
+	for _, k := range keys {
+		h = hashUint(hashUint(hashUint(h, uint64(k.Layer)), uint64(k.CQ)), uint64(k.CR))
+		for _, t := range sp.chunks[k] {
+			h = hashUint(h, names[t])
+		}
+	}
+	for i, e := range sp.index.ents {
+		if e.IsZero() {
+			continue
+		}
+		p := sp.index.pts[i]
+		h = hashString(h, e.String())
+		h = hashUint(h, uint64(math.Float32bits(p.X))|uint64(math.Float32bits(p.Y))<<32)
+		h = hashUint(h, uint64(math.Float32bits(p.Z)))
+	}
+	return h
+}
+
+const (
+	fnvOffset = 14695981039346656037
+	fnvPrime  = 1099511628211
+)
+
+func hashUint(h, v uint64) uint64 {
+	for range 8 {
+		h = (h ^ v&0xff) * fnvPrime
+		v >>= 8
+	}
+	return h
+}
+
+func hashString(h uint64, s string) uint64 {
+	for i := range len(s) {
+		h = (h ^ uint64(s[i])) * fnvPrime
+	}
+	return hashUint(h, uint64(len(s)))
+}
