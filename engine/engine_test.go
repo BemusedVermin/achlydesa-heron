@@ -81,6 +81,7 @@ const toyActions = `
 claim = { use = "one_arm" }
 
 [[action.swing.phase]]
+name = "windup"
 ticks = 2
 start = [ { use = "log", msg = "s0" } ]
 end = [ { use = "log", msg = "e0" } ]
@@ -98,6 +99,12 @@ every = [ { use = "hit" } ]
 claim = { use = "self_claim" }
 
 [[action.bad.phase]]
+ticks = 1
+
+[action.need]
+claim = { use = "missing" }
+
+[[action.need.phase]]
 ticks = 1
 
 [action.aim]
@@ -206,6 +213,10 @@ func newToyIn(t *testing.T, newSpace func() Space) (*toy, *Engine, Entity) {
 		cl.Own = append(cl.Own, first)
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	// Names a part the agent doesn't have, so the action must not start.
+	if err := Claim(r, "missing", func(c *Ctx, _ struct{}, cl *Claims) { cl.Own = append(cl.Own, Entity{}) }); err != nil {
 		t.Fatal(err)
 	}
 	if err := Claim(r, "self_claim", func(c *Ctx, _ struct{}, cl *Claims) { cl.Own = append(cl.Own, c.Agent) }); err != nil {
@@ -1038,5 +1049,32 @@ func TestSpaceHashAndClock(t *testing.T) {
 	mustStep(t, plain)
 	if _, ok := plain.SpaceHash(); ok || plain.SystemTimings(nil)[0].Time != time.Microsecond {
 		t.Fatalf("timings %v from a 1 µs clock", plain.SystemTimings(nil))
+	}
+}
+
+func TestMissingClaimedPartBlocksStart(t *testing.T) {
+	_, s, body := newToy(t)
+	need, _ := Lookup[ActionDef](s, "need")
+	if err := s.tryStart(Intent{Agent: body, Action: need}); err != nil || running(s, body) != 0 {
+		t.Fatalf("an action missing a claimed part started (%d running) or failed with %v", running(s, body), err)
+	}
+}
+
+func TestRunningStateAndHolder(t *testing.T) {
+	_, s, body := newToy(t)
+	start(t, s, body, Entity{}, "swing")
+	mustStep(t, s)
+	st, held := Core.Running.Get(s, body).State(s, 0, nil)
+	if DefName(s, st.Action) != "swing" || st.Phase != 0 || st.PhaseName != "windup" || st.Elapsed+st.Remaining != 2 || len(held) != 1 {
+		t.Fatalf("state %+v holding %v", st, held)
+	}
+	agent, i, ok := HolderOf(s, held[0])
+	if agent != body || i != 0 || !ok {
+		t.Fatalf("holder %v %d %v", agent, i, ok)
+	}
+	for arm := range Resources(s, body) {
+		if _, _, ok := HolderOf(s, arm); ok != (arm == held[0]) {
+			t.Fatal("a free arm has a holder")
+		}
 	}
 }

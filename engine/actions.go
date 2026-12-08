@@ -32,6 +32,7 @@ type ActionDef struct {
 
 // PhaseDef is one timed segment of an action; a phase of 0 ticks starts and ends in the same tick.
 type PhaseDef struct {
+	Name  string      `toml:"name"` // optional, for game code and tools
 	Ticks uint16      `toml:"ticks"`
 	Start []EffectRef `toml:"start"`
 	Every []EffectRef `toml:"every"`
@@ -237,7 +238,10 @@ func (s *Engine) tryStart(in Intent) error {
 
 	var own uint64
 	for _, r := range cl.Own {
-		if !s.alive(r) || s.ownerOf(r) != agent {
+		if !s.alive(r) {
+			return nil // a required part that is missing (the zero Entity) or gone
+		}
+		if s.ownerOf(r) != agent {
 			return fmt.Errorf("engine: action %q: a claim's Own list holds an entity that is not the agent's resource", name)
 		}
 		if Core.HeldBy.Has(s, r) {
@@ -432,19 +436,34 @@ func (s *Engine) interruptHolders(e Entity) {
 	if h := Core.HeldBy.Get(s, e); h != nil {
 		s.endAction(h.action, true)
 	}
+	if id, ok := s.ownHolder(e); ok {
+		s.endAction(id, true)
+	}
+}
+
+// holder returns the running action holding a live resource, by a world claim or else as its owner's own.
+func (s *Engine) holder(e Entity) (uint32, bool) {
+	if h := Core.HeldBy.Get(s, e); h != nil {
+		return h.action, true
+	}
+	return s.ownHolder(e)
+}
+
+// ownHolder returns the owner's running action holding a live resource as its own.
+func (s *Engine) ownHolder(e Entity) (uint32, bool) {
 	ro := s.resourceOf(e.id)
 	if ro == nil {
-		return
+		return 0, false
 	}
 	bit := uint64(1) << ro.bit
 	r := Core.Running.Get(s, s.ownerOf(e))
 	if r == nil || r.held&bit == 0 {
-		return
+		return 0, false
 	}
 	for _, id := range r.actions[:r.count] {
 		if s.acts[id].own&bit != 0 {
-			s.endAction(id, true)
-			return
+			return id, true
 		}
 	}
+	return 0, false
 }

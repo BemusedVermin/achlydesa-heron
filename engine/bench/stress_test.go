@@ -387,6 +387,23 @@ func TestStressNoAllocPerTick(t *testing.T) {
 	}
 }
 
+func TestInputRecordingNoAllocBeforeWrap(t *testing.T) {
+	s := newStress(t, 1)
+	stepN(t, s, stressWarmup)
+	in := engine.Input{Actions: make([]engine.InputAction, engine.MaxInputActions)}
+	var err error
+	allocs := testing.AllocsPerRun(200, func() { err = s.Step(in) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocs != 0 || s.Tick() >= 3600 {
+		t.Fatalf("%v allocations per tick recording input at tick %d, want 0 before the ring wraps", allocs, s.Tick())
+	}
+	if err := s.Step(engine.Input{Actions: make([]engine.InputAction, engine.MaxInputActions+1)}); err == nil {
+		t.Fatal("an input over MaxInputActions was accepted")
+	}
+}
+
 func TestStressDeterminism(t *testing.T) {
 	run := func(seed uint64) uint64 {
 		s := newStress(t, seed)

@@ -29,6 +29,9 @@ import (
 // ModeID is a registered mode.
 type ModeID uint8
 
+// MaxInputActions is the most actions one tick's Input may hold, so the recorded input never allocates.
+const MaxInputActions = 16
+
 // Input is one tick's player input, device-independent and recorded for replay.
 type Input struct {
 	Actions []InputAction
@@ -199,6 +202,11 @@ func newEngine(r *Registry, seed uint64, opts []LoadOption) (*Engine, error) {
 			return nil, errors.New("engine: the space function returned no space")
 		}
 	}
+	slots := s.inputs.Slots()
+	actions := make([]InputAction, len(slots)*MaxInputActions)
+	for i := range slots {
+		slots[i].Actions = actions[i*MaxInputActions : i*MaxInputActions : (i+1)*MaxInputActions]
+	}
 	s.queryCounter, _ = s.space.(QueryCounter)
 	s.forgetter, _ = s.space.(Forgetter)
 	s.markQueries()
@@ -275,8 +283,11 @@ func (s *Engine) bindSpace() error {
 	return nil
 }
 
-// Step runs one tick: every system in order, each followed by a commit; it finishes the tick and returns any errors met.
+// Step runs one tick: every system in order, each followed by a commit; it finishes the tick and returns any errors met, or runs nothing if the input holds more than MaxInputActions.
 func (s *Engine) Step(in Input) error {
+	if len(in.Actions) > MaxInputActions {
+		return errTooManyInputs
+	}
 	s.input = s.record(in)
 	for _, f := range s.feeds {
 		f.reset()
@@ -308,6 +319,8 @@ func (s *Engine) Step(in Input) error {
 	return errors.Join(s.errs...)
 }
 
+var errTooManyInputs = fmt.Errorf("engine: an input holds more than %d actions", MaxInputActions)
+
 // record copies a tick's input into the ring, overwriting the oldest once it is full, and returns the copy.
 func (s *Engine) record(in Input) Input {
 	slot := s.inputs.Push()
@@ -322,7 +335,11 @@ func (s *Engine) record(in Input) Input {
 func (s *Engine) recorded() []Input {
 	out := make([]Input, 0, s.inputs.Len())
 	for i := range s.inputs.Len() {
-		out = append(out, *s.inputs.At(i))
+		in := *s.inputs.At(i)
+		if len(in.Actions) == 0 {
+			in.Actions = nil // so an empty input saves as null
+		}
+		out = append(out, in)
 	}
 	return out
 }
@@ -807,6 +824,9 @@ func (s *Engine) restore(f *saveFile) error {
 		}
 	}
 	for _, in := range f.Inputs {
+		if len(in.Actions) > MaxInputActions {
+			return errTooManyInputs
+		}
 		s.record(in)
 	}
 	s.rebuildTriggerIndex()

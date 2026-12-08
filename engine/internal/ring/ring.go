@@ -25,6 +25,9 @@ func (r *Ring[T]) Push() *T {
 	return slot
 }
 
+// Slots returns every slot, held or not, so a caller can give each one reusable memory up front.
+func (r *Ring[T]) Slots() []T { return r.items }
+
 // Len returns the number of items held.
 func (r *Ring[T]) Len() int { return r.len }
 

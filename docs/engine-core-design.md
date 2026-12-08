@@ -104,12 +104,13 @@ Each component type `T` is a table `table_T : Entity ⇀ T`, and each relation t
 
 ```
 Action = ( check  : State × Agent × Intent → Bool
-         , claim  : State × Agent × Intent → Set OwnResource × Set WorldResource
+         , claim  : State × Agent × Intent → Set (OwnResource + Missing) × Set WorldResource
          , phases : [Phase] )
 Phase  = ( ticks : ℕ
          , start, every, end : [State × Agent × Intent → Commands] )   -- ordered lists
 
 canStart(agent, a)  ⇔  check(a)
+                     ∧ every r in own(a) and world(a) exists   -- a Missing part blocks the start
                      ∧ own(a) ∩ held(agent) = ∅
                      ∧ no r in own(a) is held by another agent's world claim
                      ∧ no w in world(a) is held by a world claim
@@ -223,7 +224,7 @@ func (s *Engine) Step(in Input) error // one tick: every system, each followed b
 
 ### Input, reactions and the client
 
-- **Input is part of the fold.** `Step` takes the tick's `Input`: player input already mapped to abstract actions by the client, so it doesn't depend on the device. The core records each tick's input in a ring holding the last N ticks, set with `Load(..., engine.InputHistory(ticks))` (default 3600; `Resume` takes the same options); Save writes the ring without clearing it. An earlier snapshot plus the inputs recorded since it replays exactly; a save holds the last `InputHistory` ticks of input before its own snapshot, so replaying them needs a snapshot the game kept from that earlier tick. The player's policy reads the tick's input only through `Ctx.Input`, which the core fills only for policies.
+- **Input is part of the fold.** `Step` takes the tick's `Input`: player input already mapped to abstract actions by the client, so it doesn't depend on the device. The core records each tick's input in a ring holding the last N ticks, set with `Load(..., engine.InputHistory(ticks))` (default 3600; `Resume` takes the same options); Save writes the ring without clearing it. Each slot's memory is allocated at Load or Resume for up to `MaxInputActions` (16) actions, so recording never allocates; `Step` returns an error without running the tick for an input holding more. An earlier snapshot plus the inputs recorded since it replays exactly; a save holds the last `InputHistory` ticks of input before its own snapshot, so replaying them needs a snapshot the game kept from that earlier tick. The player's policy reads the tick's input only through `Ctx.Input`, which the core fills only for policies.
 - **Reaction chains can't hang a tick.** An event emitted by a reaction is delivered at the next commit, so a chain advances one step per commit and carries over to the next tick if it's still going.
 - **The client reads state only between steps,** through queries and read methods. Ebitengine runs `Update` and `Draw` on one loop, so that's safe today. If the simulation ever moves to its own thread, the client switches to a snapshot taken after each step, with no change to game code.
 
@@ -288,7 +289,7 @@ An action is a timed transition an agent performs: a check, a claim on resources
 
 ### The concurrency rule
 
-An action may start only if its check passes and every resource its claim picks is free. Resources stay held until the action ends or is interrupted, so two actions run at once exactly when their claims don't overlap. One exception is intended: a world claim on another agent's own resource that its owner is using still starts, and pre-empts the owner's action, interrupting it (see Claims on another agent's parts). A claim returns two kinds of resource:
+An action may start only if its check passes and every resource its claim picks exists and is free. A claim is all-or-nothing: it names the parts the action needs, so it needs no separate check that they are ready. Resources stay held until the action ends or is interrupted, so two actions run at once exactly when their claims don't overlap. One exception is intended: a world claim on another agent's own resource that its owner is using still starts, and pre-empts the owner's action, interrupting it (see Claims on another agent's parts). A claim returns two kinds of resource:
 
 | Kind | What | Held as | Limit |
 | --- | --- | --- | --- |
@@ -298,7 +299,8 @@ An action may start only if its check passes and every resource its claim picks 
 - A strike claims one free arm (own) while the legs keep walking. Drinking from a thrukk claims the mouth (own) and the thrukk (world), so a second agent can't drink until the first finishes or is interrupted.
 - Attaching a graft relates it with `ResourceOf`; losing a limb unrelates it, which interrupts any action holding it. Despawning a world resource interrupts its holder the same way.
 - An agent runs at most 16 actions at once.
-- A claim that picks nothing still starts the action, holding nothing.
+- A claim that needs a part the agent lacks appends the zero Entity in its place, and a despawned entity counts the same: the action doesn't start, as when a check fails, with no error. Whether a part is otherwise usable, such as broken by a game rule, is the game's check.
+- A claim that picks nothing, or an action with no claim, still starts the action, holding nothing; that is the explicit way to start without holding.
 - A claim that breaks the rules is an error, distinct from an action that simply doesn't start: more than 4 world resources, an Own entity that isn't one of the agent's resources, or a World entity that is one of the agent's own. Begin skips the intent and the error is returned from `Step`.
 - Relating a 65th own resource to an agent skips the link at the commit, and the error is returned from `Step`.
 
@@ -543,7 +545,7 @@ type Feed[E any]   struct{ /* presentation event type: Present, Drain */ }
 type ResourceOf struct{ RelationMarker; /* Ark relation: own resource → agent */ }
 type HeldBy     struct{ /* on a world resource: the agent and action holding it */ } // Agent()
 type Agent      struct{ /* policy, decides-every-tick flag, due flag */ }            // EveryTick(), Due()
-type Running    struct{ /* up to 16 running actions; held own resources as a bitmask */ } // Actions(s, buf)
+type Running    struct{ /* up to 16 running actions; held own resources as a bitmask */ } // Actions(s, buf), State(s, i, held)
 type Triggers   struct{ /* the entity's triggers */ }                                // All(buf)
 type Scoped     struct{ /* the mode this entity is despawned with */ }               // Mode()
 type Spawned    struct{ /* the template that made the entity */ }                    // Template()
@@ -586,6 +588,7 @@ type ActionDef struct {
     Phases []PhaseDef `toml:"phase"`
 }
 type PhaseDef struct {
+    Name  string      `toml:"name"`  // optional, read through Running.State
     Ticks uint16      `toml:"ticks"` // 0 = starts and ends this tick
     Start []EffectRef `toml:"start"` // each list runs in order
     Every []EffectRef `toml:"every"`
@@ -609,6 +612,7 @@ type ScopeRef  struct{ /* self, any, or a registered relation */ }
 
 // Input
 type Input struct{ Actions []InputAction } // device-independent, recorded for replay
+const MaxInputActions = 16                 // most actions per tick; Step rejects more, so recording never allocates
 type InputAction struct {
     Action     uint16  // the client's action ID, from its input mapping
     Value      float32 // pressed, axis value or charge
@@ -663,6 +667,15 @@ type Entry struct {
     Value  any    // a copy of the value
 }
 func Inspect(s *Engine, e Entity, buf []Entry) []Entry
+type ActionState struct {
+    Action    Ref[ActionDef]
+    Phase     uint8  // index of the current phase
+    PhaseName string // its name in data, or ""
+    Elapsed   uint64 // ticks since the phase started
+    Remaining uint64 // ticks until it ends
+}
+func (r *Running) State(s *Engine, i int, held []Entity) (ActionState, []Entity) // the i-th action as Actions lists it; appends what it holds
+func HolderOf(s *Engine, resource Entity) (agent Entity, action int, ok bool)     // the running action holding an own or world resource
 func Alive(s *Engine, e Entity) bool
 func DefName[D any](s *Engine, ref Ref[D]) string
 func ModeName(s *Engine, m ModeID) string
@@ -693,7 +706,7 @@ Typed operations are methods on the handles. Everything else is a package functi
 Three core systems run every tick, in every mode, each followed by a commit. Standard-library and game systems attach after whichever one they depend on, in registration order. In timings they are named `decide`, `begin` and `advance`.
 
 1. **Decide.** The registered schedule (or the default) picks the agents that are due; they run their policies and emit intents.
-2. **Begin.** Each intent's check and claim run. Legal intents whose claimed resources are all free start (a world claim on another agent's in-use resource pre-empts it, see The concurrency rule), including those whose claim picks nothing; phase 0's `start` effect runs. An invalid claim is skipped and its error returned from `Step`.
+2. **Begin.** Each intent's check and claim run. Legal intents whose claimed resources are all free start (a world claim on another agent's in-use resource pre-empts it, see The concurrency rule), including those whose claim picks nothing (one naming a missing part doesn't start); phase 0's `start` effect runs. An invalid claim is skipped and its error returned from `Step`.
 3. **Advance.** The timing wheel yields every action whose phase ends this tick. Its `end` effect runs, then the next phase's `start`, or the claim is released if it was the last phase. `every` effects run for actions currently in a phase that has one.
 
 For example, a game using std/hexspace runs Decide, Begin, hexspace motion, hexspace index, Advance, then its own systems; Advance comes after the index so hit windows see this tick's positions.
@@ -707,6 +720,7 @@ The simulation tells the client what happened through a one-way feed of presenta
 | `feed.Present(s, e)` | Append a typed presentation event for this tick |
 | `feed.Drain(s, buf) []E` | Client side: append this tick's events of the handle's type to buf and return it |
 | `Progress(s, agent, action)` | How far through its current phase an action is, from 0 to 1, for animating wind-ups and recoveries |
+| `running.State(s, i, held)`, `HolderOf(s, resource)` | A running action's definition, phase index and name, ticks into and left in the phase, and the entities it holds; which agent's action, by its index in `Running`, holds a resource, own or world |
 
 ### Saves
 
@@ -820,7 +834,7 @@ Every task spec states its exported API up front, and agents may not add exporte
 - Doc comments only on exported identifiers, one sentence, saying what it's for rather than restating the code.
 - No comments that narrate code. No logging in tick paths.
 - Errors at load time, registration and I/O boundaries, and from `Step`. Registered tick code (effects, checks, claims, policies, systems) doesn't return errors. The core never panics: misuse returns an error, either to the caller (`Spawn`, `table.Add`) or, when it is found while applying commands or starting actions, from `Step` after the tick finishes.
-- **Result buffers.** A hot-path call that produces a list takes a `buf` slice from the caller, appends its results to it, and returns the slice. Returning it is necessary because appending past the buffer's capacity moves it to new memory, which the caller's variable wouldn't see. So the call site always reassigns, and passes `buf[:0]` to reuse the memory while dropping the old contents: `nearby = space.Near(p, 12, nearby[:0])`. Results are only valid until the next call that reuses the same buffer; copy them out to keep them. Once each buffer reaches its peak size, these calls allocate nothing. `Near`, `Neighbors`, `Policy`, `Schedule`, `Drain`, `SystemTimings`, `Running.Actions`, `Triggers.All` and `Inspect` follow this rule.
+- **Result buffers.** A hot-path call that produces a list takes a `buf` slice from the caller, appends its results to it, and returns the slice. Returning it is necessary because appending past the buffer's capacity moves it to new memory, which the caller's variable wouldn't see. So the call site always reassigns, and passes `buf[:0]` to reuse the memory while dropping the old contents: `nearby = space.Near(p, 12, nearby[:0])`. Results are only valid until the next call that reuses the same buffer; copy them out to keep them. Once each buffer reaches its peak size, these calls allocate nothing. `Near`, `Neighbors`, `Policy`, `Schedule`, `Drain`, `SystemTimings`, `Running.Actions`, `Running.State`, `Triggers.All` and `Inspect` follow this rule.
 - Tests only for non-trivial logic: hex math, collision, data decoding, determinism. No tests of tooling, of trivial code, or of tests.
 
 ### Review checks

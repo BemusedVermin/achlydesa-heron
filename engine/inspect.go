@@ -59,3 +59,50 @@ func DefName[D any](s *Engine, ref Ref[D]) string {
 
 // ModeName returns a registered mode's name, or "" if there is no such mode.
 func ModeName(s *Engine, m ModeID) string { return s.modeName(m) }
+
+// ActionState is one running action as game code and tools read it.
+type ActionState struct {
+	Action    Ref[ActionDef]
+	Phase     uint8  // index of the current phase
+	PhaseName string // the phase's name in data, or ""
+	Elapsed   uint64 // ticks since the phase started
+	Remaining uint64 // ticks until the phase ends
+}
+
+// State returns the i-th of the agent's running actions, in the order Actions lists them, and appends the entities it holds to held.
+func (r *Running) State(s *Engine, i int, held []Entity) (ActionState, []Entity) {
+	if i < 0 || i >= int(r.count) {
+		return ActionState{}, held
+	}
+	a := &s.acts[r.actions[i]]
+	st := ActionState{Action: a.ref, Phase: a.phase, PhaseName: a.def.Phases[a.phase].Name}
+	if s.tick > a.start {
+		st.Elapsed = s.tick - a.start
+	}
+	if a.end > s.tick {
+		st.Remaining = a.end - s.tick
+	}
+	for _, e := range s.owned.Of(a.agent.id) {
+		if ro := s.resourceOf(e); ro != nil && a.own&(1<<ro.bit) != 0 {
+			held = append(held, Entity{e})
+		}
+	}
+	return st, append(held, a.world[:a.nworld]...)
+}
+
+// HolderOf returns the agent whose running action holds a resource, own or world, and that action's index in its Running list.
+func HolderOf(s *Engine, resource Entity) (agent Entity, action int, ok bool) {
+	if !s.alive(resource) {
+		return Entity{}, 0, false
+	}
+	id, ok := s.holder(resource)
+	if !ok {
+		return Entity{}, 0, false
+	}
+	a := &s.acts[id]
+	r := Core.Running.Get(s, a.agent)
+	if r == nil {
+		return Entity{}, 0, false
+	}
+	return a.agent, slices.Index(r.actions[:r.count], id), true
+}
