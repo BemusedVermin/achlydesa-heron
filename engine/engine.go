@@ -492,6 +492,7 @@ type saveFile struct {
 	Rand          map[string][]byte
 	Shapes        map[string]string
 	Entities      []saveEntity
+	Owned         [][]ecs.Entity // each owner's resources in Resources order, the owner first
 	Actions       []saveAction
 	Free          []uint32
 	Wheel         [][][2]uint32
@@ -578,6 +579,9 @@ func (s *Engine) Save(w io.Writer) error {
 			se.C = append(se.C, c)
 		}
 		f.Entities = append(f.Entities, se)
+		if list := s.owned.Of(e); len(list) > 0 {
+			f.Owned = append(f.Owned, append([]ecs.Entity{e}, list...))
+		}
 	}
 	for i := range s.acts {
 		a := &s.acts[i]
@@ -646,7 +650,7 @@ func (s *Engine) saveCmd(c command) (saveCmd, error) {
 		sc.Name = s.defs[kindTemplate].name(c.idx)
 	case cmdAddTrigger, cmdRemoveTrigger:
 		sc.Name = s.defs[kindTrigger].name(c.idx)
-	case cmdInterrupt:
+	case cmdInterrupt, cmdStart:
 		sc.Name = s.defs[kindAction].name(c.idx)
 	case cmdSetMode, cmdScope:
 		sc.Name = s.modeName(ModeID(c.idx))
@@ -758,10 +762,22 @@ func (s *Engine) restore(f *saveFile) error {
 			}
 		}
 	}
-	q := ecs.NewFilter1[ResourceOf](s.world).Query()
-	for q.Next() {
-		if owner := q.GetRelation(0); s.world.Alive(owner) {
-			s.owned.Add(owner, q.Entity())
+	if f.Owned == nil { // a save from before the order was stored: rebuild it in relation-table order
+		q := ecs.NewFilter1[ResourceOf](s.world).Query()
+		for q.Next() {
+			if owner := q.GetRelation(0); s.world.Alive(owner) {
+				s.owned.Add(owner, q.Entity())
+			}
+		}
+	}
+	for _, list := range f.Owned {
+		if len(list) == 0 {
+			continue
+		}
+		for _, r := range list[1:] {
+			if s.world.Alive(r) && s.tables[coreResourceOf].target(r) == list[0] {
+				s.owned.Add(list[0], r)
+			}
 		}
 	}
 	actions := s.defs[kindAction].(*defTable[ActionDef])
@@ -849,7 +865,7 @@ func (s *Engine) restoreCmd(sc saveCmd) error {
 		err = defID(kindTemplate)
 	case cmdAddTrigger, cmdRemoveTrigger:
 		err = defID(kindTrigger)
-	case cmdInterrupt:
+	case cmdInterrupt, cmdStart:
 		err = defID(kindAction)
 	case cmdSetMode, cmdScope:
 		var m ModeID

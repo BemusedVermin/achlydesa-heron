@@ -69,6 +69,18 @@ func (c *Ctx) Mark(e Entity) bool {
 	return true
 }
 
+// Start queues starting an intent's action at the next commit, in log order, exactly as for a policy's intent; nothing happens if the agent or the intent's target is gone.
+func Start(s *Engine, in Intent) {
+	s.queue(command{kind: cmdStart, table: in.Action.kind, idx: in.Action.id, e: in.Agent, e2: in.Target, at: in.Aim})
+}
+
+func (s *Engine) startQueued(in Intent) error {
+	if !s.alive(in.Agent) || !in.Target.IsZero() && !s.alive(in.Target) {
+		return nil
+	}
+	return s.tryStart(in)
+}
+
 // Interrupt queues ending an agent's running instances of an action and releasing their claims.
 func Interrupt(s *Engine, agent Entity, action Ref[ActionDef]) {
 	s.queue(command{kind: cmdInterrupt, table: action.kind, idx: action.id, e: agent})

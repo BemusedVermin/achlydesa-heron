@@ -116,6 +116,10 @@ canStart(agent, a)  ⇔  check(a)
                      ∧ no w in world(a) is held by a world claim
                      -- w may be another agent's own resource its owner is using:
                      -- the claim still starts, and pre-empts the owner's action
+
+start(intent) ∈ Commands   -- applied in log order at the commit; begins the action iff canStart,
+                           -- exactly as a policy's intent; a no-op if the agent or the intent's
+                           -- target is gone
 ```
 
 This is a timed Petri net. A Petri net models concurrency with tokens held in places and transitions that consume them; the timed variant lets a transition hold its tokens for a duration. Here resources are tokens, and an action is a transition that holds its claimed resources for the sum of its phases. Own resources are tokens only their agent can ever take; world resources are tokens any agent can compete for. Two actions run at once exactly when their claims are disjoint; the one exception is pre-emption, where a world claim on a resource another agent owns and is using takes it and interrupts the owner's action. This gives the concurrency rule precise, well-studied semantics. Limbs with independent clocks, two agents reaching for the same door, or an agent that can only do one thing at a time are all instances of this one rule.
@@ -199,7 +203,7 @@ The `engine` package keeps the hub (the `Engine`, `Ctx`, handles, queries, actio
 - `wheel`: the timing wheel, action slots bucketed by the tick their phase ends.
 - `everylist`: the actions in a phase with `every` effects, in entry order, removed by tombstone and compacted each advance.
 - `bytarget`: running actions indexed by their intent's target, so a despawn finds them without a scan.
-- `owned`: each owner's resource list, in relation-table order with swap-remove.
+- `owned`: each owner's resource list, in relate order with swap-remove, saved and restored as is.
 - `ring`: the input history Save keeps.
 - `rng`: the named random streams derived from the seed, with their save, restore and hash.
 - `statehash`: the FNV-1a hashing of state behind `Engine.Hash`.
@@ -318,6 +322,7 @@ When an entity is despawned, the core interrupts every action that targets it, h
 - A hit window is an `every` effect on the active phase that asks the space what an arc touches. The core doesn't know what a hit is.
 - `Ctx.Mark(e)` returns true the first time an entity is marked during one action, so a hit window touches each target once.
 - Interrupting is a command: it skips the remaining phases, releases the claim, and emits an `Interrupted` event that reactions can respond to, for example by staggering. `Interrupted` is a built-in event type: its handle is `engine.Core.Interrupted`, and data names it `interrupted`.
+- Starting is a command too: `engine.Start(s, intent)` from an effect, a reaction or setup code begins the intent's action at that commit, in log order, after the commands queued before it. Its check and claim run as for a policy's intent: a failing check or a missing or held part means it doesn't start, with no error, and a world claim pre-empts as usual. It is a no-op if the agent or the intent's non-zero target is gone by then. Like a policy's intent, it can start a second instance of an action the agent already runs when the claim finds free parts (a second arm); held parts stop it. A hit effect can so make the struck agent flinch in the same tick.
 
 ## Agents
 
@@ -673,9 +678,17 @@ type ActionState struct {
     PhaseName string // its name in data, or ""
     Elapsed   uint64 // ticks since the phase started
     Remaining uint64 // ticks until it ends
+    Intent    Intent // the intent that started it: target and aim
 }
 func (r *Running) State(s *Engine, i int, held []Entity) (ActionState, []Entity) // the i-th action as Actions lists it; appends what it holds
 func HolderOf(s *Engine, resource Entity) (agent Entity, action int, ok bool)     // the running action holding an own or world resource
+type EffectParams struct {
+    Name   string // the effect's registered name
+    When   EffectWhen // WhenStart, WhenEvery or WhenEnd
+    Params any    // a copy of the parameters data gave it
+}
+type EffectWhen string // "start", "every", "end": WhenStart, WhenEvery, WhenEnd
+func Effects(s *Engine, action Ref[ActionDef], phase int, buf []EffectParams) []EffectParams // a phase's effects, start then every then end
 func Alive(s *Engine, e Entity) bool
 func DefName[D any](s *Engine, ref Ref[D]) string
 func ModeName(s *Engine, m ModeID) string
@@ -694,8 +707,10 @@ Typed operations are methods on the handles. Everything else is a package functi
 | `Spawn(s, template, at) (Entity, error)`, `Despawn(s, e)` | Spawn returns the entity now and queues its components; Despawn queues its removal |
 | `AddTrigger(s, e, trigger)`, `RemoveTrigger(s, e, trigger)` | Queue attaching or detaching a trigger, named by a `Ref[TriggerDef]` |
 | `Interrupt(s, agent, action)` | Queue ending the agent's running instances of an action and releasing their claims |
+| `Start(s, intent)` | Queue starting an action at the next commit, exactly as a policy's intent; a no-op if the agent or target is gone |
+| `Effects(s, action, phase, buf)` | Append a phase's effects with their registered names and data parameters, so a viewer can draw a telegraph from the data the hit uses; for tools, never a tick |
 | `SetMode(s, mode)` | Queue a mode change; entities scoped to the old mode are despawned |
-| `Resources(s, agent)`, `Free(s, resource)` | Iterate an entity's own resources (agent or not), without allocating, from a list the core keeps per owner, updated at commits by relate, unrelate and despawn and rebuilt on Resume, in the order they were related except that removing one moves the last into its place; whether a resource, own or world, is held by no action (an own resource its owner is using is not free, though a world claim on it still starts and pre-empts the owner) |
+| `Resources(s, agent)`, `Free(s, resource)` | Iterate an entity's own resources (agent or not), without allocating, from a list the core keeps per owner, updated at commits by relate, unrelate and despawn, in the order they were related except that removing one moves the last into its place; Save stores each list's order and Resume restores it exactly, so the order is canonical across Save and Resume; whether a resource, own or world, is held by no action (an own resource its owner is using is not free, though a world claim on it still starts and pre-empts the owner) |
 | `links.Target(s, from) Entity` | Read the entity a relation points to, or the zero entity |
 | `engine.Core.Running.Get(s, agent)` and the other core handles | Read core-owned state through its read methods: who holds a resource, which actions an agent is running, which template made an entity, its triggers and mode scope |
 | `Scope(s, e, mode)` | Queue tying an entity to a mode, so it is despawned when that mode ends |
@@ -834,7 +849,7 @@ Every task spec states its exported API up front, and agents may not add exporte
 - Doc comments only on exported identifiers, one sentence, saying what it's for rather than restating the code.
 - No comments that narrate code. No logging in tick paths.
 - Errors at load time, registration and I/O boundaries, and from `Step`. Registered tick code (effects, checks, claims, policies, systems) doesn't return errors. The core never panics: misuse returns an error, either to the caller (`Spawn`, `table.Add`) or, when it is found while applying commands or starting actions, from `Step` after the tick finishes.
-- **Result buffers.** A hot-path call that produces a list takes a `buf` slice from the caller, appends its results to it, and returns the slice. Returning it is necessary because appending past the buffer's capacity moves it to new memory, which the caller's variable wouldn't see. So the call site always reassigns, and passes `buf[:0]` to reuse the memory while dropping the old contents: `nearby = space.Near(p, 12, nearby[:0])`. Results are only valid until the next call that reuses the same buffer; copy them out to keep them. Once each buffer reaches its peak size, these calls allocate nothing. `Near`, `Neighbors`, `Policy`, `Schedule`, `Drain`, `SystemTimings`, `Running.Actions`, `Running.State`, `Triggers.All` and `Inspect` follow this rule.
+- **Result buffers.** A hot-path call that produces a list takes a `buf` slice from the caller, appends its results to it, and returns the slice. Returning it is necessary because appending past the buffer's capacity moves it to new memory, which the caller's variable wouldn't see. So the call site always reassigns, and passes `buf[:0]` to reuse the memory while dropping the old contents: `nearby = space.Near(p, 12, nearby[:0])`. Results are only valid until the next call that reuses the same buffer; copy them out to keep them. Once each buffer reaches its peak size, these calls allocate nothing. `Near`, `Neighbors`, `Policy`, `Schedule`, `Drain`, `SystemTimings`, `Running.Actions`, `Running.State`, `Triggers.All`, `Inspect` and `Effects` follow this rule.
 - Tests only for non-trivial logic: hex math, collision, data decoding, determinism. No tests of tooling, of trivial code, or of tests.
 
 ### Review checks

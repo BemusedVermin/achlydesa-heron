@@ -1,4 +1,4 @@
-// Package owned keeps each owner's resources in Ark's relation-table order: appended when related, and removed by moving the last into the gap.
+// Package owned keeps each owner's resources in the order they were related, with removal moving the last into the gap.
 package owned
 
 import (

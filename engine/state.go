@@ -335,6 +335,7 @@ const (
 	cmdInterrupt
 	cmdSetMode
 	cmdScope
+	cmdStart
 )
 
 // command is one queued structural change; table and idx mean different things per kind.
@@ -434,6 +435,8 @@ func (s *Engine) apply(c command) error {
 		}
 	case cmdSetMode:
 		s.changeMode(ModeID(c.idx))
+	case cmdStart:
+		return s.startQueued(Intent{Agent: c.e, Target: c.e2, Action: Ref[ActionDef]{kind: c.table, id: c.idx}, Aim: c.at})
 	case cmdScope:
 		if s.alive(c.e) {
 			s.tables[coreScoped].setValue(c.e.id, Scoped{mode: ModeID(c.idx)})

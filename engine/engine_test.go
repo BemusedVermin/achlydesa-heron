@@ -1078,3 +1078,100 @@ func TestRunningStateAndHolder(t *testing.T) {
 		}
 	}
 }
+
+type reachParams struct {
+	Reach float32 `toml:"reach"`
+}
+
+func TestEffectStartsActionSameTick(t *testing.T) {
+	var r Registry
+	var post Entity
+	var flinch Ref[ActionDef]
+	err := errors.Join(
+		Policy(&r, "idle", func(c *Ctx, buf []Intent) []Intent { return buf }),
+		Effect(&r, "strike", func(c *Ctx, p reachParams) {
+			Start(c.Engine, Intent{Agent: c.Intent.Target, Action: flinch, Aim: Point{X: p.Reach}})
+		}),
+		Claim(&r, "grab", func(c *Ctx, _ struct{}, cl *Claims) { cl.World = append(cl.World, post) }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := fstest.MapFS{"a.toml": {Data: []byte(`
+[template.fighter]
+policy = "idle"
+
+[template.post]
+
+[action.strike]
+[[action.strike.phase]]
+ticks = 3
+start = [ { use = "strike", reach = 1.5 } ]
+
+[action.flinch]
+claim = { use = "grab" }
+[[action.flinch.phase]]
+ticks = 5
+`)}}
+	s, err := Load(&r, data, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fighter, _ := Lookup[TemplateDef](s, "fighter")
+	postT, _ := Lookup[TemplateDef](s, "post")
+	strike, _ := Lookup[ActionDef](s, "strike")
+	flinch, _ = Lookup[ActionDef](s, "flinch")
+	a, _ := Spawn(s, fighter, Point{})
+	b, _ := Spawn(s, fighter, Point{})
+	post, _ = Spawn(s, postT, Point{})
+	mustStep(t, s)
+	tick := s.Tick()
+	Start(s, Intent{Agent: a, Target: b, Action: strike})
+	mustStep(t, s)
+	h := Core.HeldBy.Get(s, post)
+	st, _ := Core.Running.Get(s, b).State(s, 0, nil)
+	if h == nil || h.Agent() != b || running(s, b) != 1 || st.Elapsed != 1 || st.Intent.Aim.X != 1.5 || s.Tick() != tick+1 {
+		t.Fatalf("flinch not started by the strike in the same tick: held %v, %d running, %+v", h, running(s, b), st)
+	}
+	Start(s, Intent{Agent: b, Action: flinch}) // its post is held: doesn't start
+	Start(s, Intent{Agent: a, Action: strike}) // claims nothing: a second instance starts
+	mustStep(t, s)
+	if running(s, b) != 1 || running(s, a) != 2 {
+		t.Fatalf("second starts: %d flinches, %d strikes, want 1 and 2", running(s, b), running(s, a))
+	}
+	eff := Effects(s, strike, 0, nil)
+	if len(eff) != 1 || eff[0].Name != "strike" || eff[0].When != WhenStart || eff[0].Params.(reachParams).Reach != 1.5 {
+		t.Fatalf("effects %+v", eff)
+	}
+}
+
+func TestResourcesOrderSurvivesResume(t *testing.T) {
+	ty, s, _ := newToy(t)
+	arm, _ := Lookup[TemplateDef](s, "arm")
+	owner, _ := Spawn(s, arm, Point{})
+	var parts []Entity
+	for range 6 {
+		p, _ := Spawn(s, arm, Point{})
+		parts = append(parts, p)
+	}
+	mustStep(t, s)
+	for _, i := range []int{3, 1, 5, 0, 4, 2} {
+		Core.ResourceOf.Relate(s, parts[i], owner)
+	}
+	mustStep(t, s)
+	Despawn(s, parts[1])
+	Core.ResourceOf.Unrelate(s, parts[3])
+	mustStep(t, s)
+	before := slices.Collect(Resources(s, owner))
+	var buf bytes.Buffer
+	if err := s.Save(&buf); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Resume(&ty.r, toyData(toyActions), &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := slices.Collect(Resources(c, owner)); !slices.Equal(after, before) {
+		t.Fatalf("resources %v after Resume, want %v", after, before)
+	}
+}

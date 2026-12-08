@@ -3,6 +3,7 @@ package hexspace
 import (
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
 )
@@ -15,6 +16,7 @@ type index struct {
 	slots []uint32
 	start []int32
 	order []int32
+	found []int32 // scratch: the entries one near call matched, sorted into index order
 	shift uint
 }
 
@@ -83,6 +85,7 @@ func (ix *index) near(p engine.Point, radius float32, buf []engine.Entity) []eng
 		}
 		return buf
 	}
+	found := ix.found[:0]
 	for l := layer - dl; l <= layer+dl; l++ {
 		for gy := gy0; gy <= gy1; gy++ {
 			for gx := gx0; gx <= gx1; gx++ {
@@ -90,12 +93,17 @@ func (ix *index) near(p engine.Point, radius float32, buf []engine.Entity) []eng
 				s := ix.slot(k)
 				for _, i := range ix.order[ix.start[s]:ix.start[s+1]] {
 					if ix.keys[i] == k && !ix.ents[i].IsZero() && ix.g.distance(p, ix.pts[i]) <= radius {
-						buf = append(buf, ix.ents[i])
+						found = append(found, i)
 					}
 				}
 			}
 		}
 	}
+	slices.Sort(found) // both paths give index order, whichever the radius picks
+	for _, i := range found {
+		buf = append(buf, ix.ents[i])
+	}
+	ix.found = found
 	return buf
 }
 

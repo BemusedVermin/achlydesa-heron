@@ -86,6 +86,7 @@ type fnType struct {
 	kind      fnKind
 	newParams func() any
 	decode    func(s *Engine, raw map[string]any) (uint32, error)
+	param     func(s *Engine, i uint32) any // a copy of decoded parameters i
 	check     func(c *Ctx, params uint32) bool
 	claim     func(c *Ctx, params uint32, claims *Claims)
 	effect    func(c *Ctx, params uint32)
@@ -293,6 +294,7 @@ func addFn[P any](r *Registry, name string, f fnType) (uint32, error) {
 	idx := uint32(len(r.fns))
 	f.name = name
 	f.newParams = func() any { return new([]P) }
+	f.param = func(s *Engine, i uint32) any { return (*s.params[idx].(*[]P))[i] }
 	f.decode = func(s *Engine, raw map[string]any) (uint32, error) {
 		var p P
 		if len(raw) > 0 {

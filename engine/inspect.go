@@ -67,6 +67,7 @@ type ActionState struct {
 	PhaseName string // the phase's name in data, or ""
 	Elapsed   uint64 // ticks since the phase started
 	Remaining uint64 // ticks until the phase ends
+	Intent    Intent // the intent that started the action, with its target and aim
 }
 
 // State returns the i-th of the agent's running actions, in the order Actions lists them, and appends the entities it holds to held.
@@ -75,7 +76,7 @@ func (r *Running) State(s *Engine, i int, held []Entity) (ActionState, []Entity)
 		return ActionState{}, held
 	}
 	a := &s.acts[r.actions[i]]
-	st := ActionState{Action: a.ref, Phase: a.phase, PhaseName: a.def.Phases[a.phase].Name}
+	st := ActionState{Action: a.ref, Phase: a.phase, PhaseName: a.def.Phases[a.phase].Name, Intent: a.intent}
 	if s.tick > a.start {
 		st.Elapsed = s.tick - a.start
 	}
@@ -105,4 +106,42 @@ func HolderOf(s *Engine, resource Entity) (agent Entity, action int, ok bool) {
 		return Entity{}, 0, false
 	}
 	return a.agent, slices.Index(r.actions[:r.count], id), true
+}
+
+// EffectWhen says which of a phase's effect lists an effect is in.
+type EffectWhen string
+
+// The effect lists of a phase.
+const (
+	WhenStart EffectWhen = "start"
+	WhenEvery EffectWhen = "every"
+	WhenEnd   EffectWhen = "end"
+)
+
+// EffectParams is one effect of an action's phase with the parameters data gave it, for tools such as a telegraph.
+type EffectParams struct {
+	Name   string // the effect's registered name
+	When   EffectWhen
+	Params any // a copy of the decoded parameters
+}
+
+// Effects appends the effects of an action's phase, start then every then end, to buf; it is for tools, never a tick.
+func Effects(s *Engine, action Ref[ActionDef], phase int, buf []EffectParams) []EffectParams {
+	d := Def(s, action)
+	if d == nil || phase < 0 || phase >= len(d.Phases) {
+		return buf
+	}
+	ph := &d.Phases[phase]
+	for _, l := range [...]struct {
+		when EffectWhen
+		list []EffectRef
+	}{{WhenStart, ph.Start}, {WhenEvery, ph.Every}, {WhenEnd, ph.End}} {
+		for _, ef := range l.list {
+			if ef.fn != 0 {
+				f := &s.reg.fns[ef.fn]
+				buf = append(buf, EffectParams{Name: f.name, When: l.when, Params: f.param(s, ef.params)})
+			}
+		}
+	}
+	return buf
 }

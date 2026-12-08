@@ -1,4 +1,4 @@
-// Package shapes answers arc and circle queries around an agent over the simulation's space, using Space.Near and Space.At.
+// Package shapes answers arc and circle queries around an agent over the simulation's space, using Space.Near and Space.At, and tests sectors, circles and rotated rectangles against each other, so an attack can find which part of a body it struck.
 package shapes
 
 import (

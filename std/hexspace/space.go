@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine"
+	"github.com/BemusedVermin/achlydesa-heron/std/shapes"
 )
 
 // Position is where an entity is; Z is its layer.
@@ -54,6 +55,41 @@ func number(v any) (float64, bool) {
 	return 0, false
 }
 
+// Hitbox is a part's shape relative to its owner: its centre's offset from the owner's centre in the owner's frame (+X along the owner's Facing) and its size, a circle of Radius or, when HalfX or HalfY is above zero, a rectangle of those half extents turned with the owner. Template `hitbox = { x = 0.2, y = 0.25, radius = 0.12 }` or `{ half_x = 0.3, half_y = 0.1 }`; on a body itself the offset is from its own centre.
+type Hitbox struct {
+	X, Y         float32
+	Radius       float32
+	HalfX, HalfY float32
+}
+
+// UnmarshalTOML decodes a hitbox from a template, rejecting unknown keys, negative or non-finite sizes, and a radius given with half extents.
+func (h *Hitbox) UnmarshalTOML(v any) error {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return fmt.Errorf("hexspace: hitbox must be a table, got %T", v)
+	}
+	fields := map[string]*float32{"x": &h.X, "y": &h.Y, "radius": &h.Radius, "half_x": &h.HalfX, "half_y": &h.HalfY}
+	for k, x := range m {
+		dst, ok := fields[k]
+		if !ok {
+			return fmt.Errorf("hexspace: hitbox has unknown field %q", k)
+		}
+		f, ok := number(x)
+		if !ok || math.IsInf(f, 0) || math.IsNaN(f) || (k != "x" && k != "y" && f < 0) {
+			return fmt.Errorf("hexspace: hitbox %s must be a finite number (non-negative for a size), got %v", k, x)
+		}
+		*dst = float32(f)
+	}
+	if h.Radius > 0 && (h.HalfX > 0 || h.HalfY > 0) {
+		return errors.New("hexspace: a hitbox is a circle (radius) or a rectangle (half_x, half_y), not both")
+	}
+	return nil
+}
+
+func (h *Hitbox) part(e engine.Entity) shapes.Part {
+	return shapes.Part{Entity: e, X: h.X, Y: h.Y, Radius: h.Radius, HalfX: h.HalfX, HalfY: h.HalfY}
+}
+
 // Steer is the movement an entity wants, written by policies and effects: a direction in the plane and a speed in metres per second.
 type Steer struct {
 	X     float32 `toml:"x"`
@@ -82,9 +118,11 @@ type placement struct {
 
 // Handles holds hexspace's component tables, which are registry-wide and the same for every engine, and the Config they were registered with.
 type Handles struct {
-	Position engine.Table[Position] // read-only outside this package: read methods only, never Add or Remove
-	Body     engine.Table[Body]     // read-only outside this package
-	Steer    engine.Table[Steer]    // an input component that policies and effects write directly
+	Position engine.Table[Position]      // read-only outside this package: read methods only, never Add or Remove
+	Body     engine.Table[Body]          // read-only outside this package
+	Steer    engine.Table[Steer]         // an input component that policies and effects write directly
+	Facing   engine.Table[shapes.Facing] // an input component the game writes: which way a body faces, turning its parts' offsets and rectangles
+	Hitbox   engine.Table[Hitbox]        // a part's offset and shape relative to its owner, from data
 	cfg      Config
 }
 
@@ -106,6 +144,7 @@ type Space struct {
 	palette  []engine.Ref[Terrain]
 	flags    []uint8
 	index    index
+	extent   float32 // the largest hitbox Extent as of the last index pass
 	queries  uint64
 }
 
@@ -126,6 +165,12 @@ func Register(r *engine.Registry, cfg Config, generate func(s *engine.Engine, la
 		return Handles{}, err
 	}
 	if h.Steer, err = engine.Component[Steer](r, "steer"); err != nil {
+		return Handles{}, err
+	}
+	if h.Facing, err = engine.Component[shapes.Facing](r, "facing"); err != nil {
+		return Handles{}, err
+	}
+	if h.Hitbox, err = engine.Component[Hitbox](r, "hitbox"); err != nil {
 		return Handles{}, err
 	}
 	if err := engine.Defs[Terrain](r, "terrain"); err != nil {
@@ -356,7 +401,7 @@ func (sp *Space) At(e engine.Entity) (engine.Point, bool) {
 	return p.p, true
 }
 
-// Near appends the entities whose indexed position is within radius of p.
+// Near appends the entities whose indexed position is within radius of p, in index order: the order the last index pass met them, which Snapshot keeps.
 func (sp *Space) Near(p engine.Point, radius float32, buf []engine.Entity) []engine.Entity {
 	sp.queries++
 	return sp.index.near(p, radius, buf)
@@ -459,32 +504,47 @@ func (sp *Space) motion(s *engine.Engine) {
 		if sp.Body.Has(s, e) {
 			continue // a part with a Body moves itself
 		}
-		if at, ok := sp.anchor(s, e); ok {
-			pos.p = at
+		o, at, ok := sp.anchor(s, e)
+		if !ok {
+			continue
 		}
+		if hb := sp.Hitbox.Get(s, e); hb != nil {
+			ox, oy := sp.facing(s, o).Rotate(hb.X, hb.Y)
+			at.X, at.Y = at.X+ox, at.Y+oy
+		}
+		pos.p = at
 	}
 }
 
-// anchor returns where a bodiless part sits: the position of the first owner up e's resource_of chain that has a Body, else of the topmost owner with a Position; false if no owner has a position or the chain loops.
-func (sp *Space) anchor(s *engine.Engine, e engine.Entity) (engine.Point, bool) {
+// facing returns e's Facing, or the zero Facing (+X) if it has none.
+func (sp *Space) facing(s *engine.Engine, e engine.Entity) shapes.Facing {
+	if f := sp.Facing.Get(s, e); f != nil {
+		return *f
+	}
+	return shapes.Facing{}
+}
+
+// anchor returns the owner a bodiless part follows and its position: the first owner up e's resource_of chain that has a Body, else the topmost owner with a Position; false if no owner has a position or the chain loops.
+func (sp *Space) anchor(s *engine.Engine, e engine.Entity) (engine.Entity, engine.Point, bool) {
 	var at engine.Point
+	var owner engine.Entity
 	found := false
 	mark, lap, steps := e, 1, 0 // Brent's cycle check: mark jumps ahead at doubling lap lengths
 	for o := engine.Core.ResourceOf.Target(s, e); !o.IsZero(); o = engine.Core.ResourceOf.Target(s, o) {
 		if o == mark {
-			return engine.Point{}, false
+			return engine.Entity{}, engine.Point{}, false
 		}
 		if p := sp.Position.Get(s, o); p != nil {
-			at, found = p.p, true
+			at, owner, found = p.p, o, true
 			if sp.Body.Has(s, o) {
-				return at, true
+				return owner, at, true
 			}
 		}
 		if steps++; steps == lap {
 			mark, lap, steps = o, 2*lap, 0
 		}
 	}
-	return at, found
+	return owner, at, found
 }
 
 func (sp *Space) reindex(s *engine.Engine) {
@@ -495,11 +555,36 @@ func (sp *Space) reindex(s *engine.Engine) {
 		ix.pts = append(ix.pts, p.p)
 	}
 	ix.build()
+	sp.extent = 0
+	for e, hb := range engine.Query1(s, sp.Hitbox) {
+		sp.extent = max(sp.extent, hb.part(e).Extent())
+	}
 }
+
+// Parts appends e's parts if e has a Body (shapes.PartSource): its own Hitbox first, then each of its direct resources that has a Hitbox and no Body, in engine.Resources order; it also returns e's Facing, the zero Facing (+X) if it has none. A body with no Hitbox anywhere has no parts.
+func (sp *Space) Parts(e engine.Entity, buf []shapes.Part) ([]shapes.Part, shapes.Facing) {
+	s := sp.eng
+	if s == nil || !sp.Body.Has(s, e) {
+		return buf, shapes.Facing{}
+	}
+	if hb := sp.Hitbox.Get(s, e); hb != nil {
+		buf = append(buf, hb.part(e))
+	}
+	for r := range engine.Resources(s, e) {
+		if hb := sp.Hitbox.Get(s, r); hb != nil && !sp.Body.Has(s, r) {
+			buf = append(buf, hb.part(r))
+		}
+	}
+	return buf, sp.facing(s, e)
+}
+
+// Extent returns the largest shapes.Part.Extent of any Hitbox as of the last index pass, which bounds how far a body's parts reach from its centre (shapes.PartSource).
+func (sp *Space) Extent() float32 { return sp.extent }
 
 type snapshot struct {
 	Index  []placement
 	Chunks []ChunkCoord
+	Extent float32
 }
 
 // Snapshot returns the spatial index as of its last pass and which chunks are loaded, for Save; positions themselves are saved by the engine.
@@ -511,6 +596,7 @@ func (sp *Space) Snapshot() ([]byte, error) {
 		}
 	}
 	snap.Chunks = sp.LoadedChunks(nil)
+	snap.Extent = sp.extent
 	return json.Marshal(snap)
 }
 
@@ -528,6 +614,7 @@ func (sp *Space) Restore(data []byte) error {
 		ix.pts = append(ix.pts, pl.P)
 	}
 	ix.build()
+	sp.extent = snap.Extent
 	sp.restored = snap.Chunks
 	return nil
 }
@@ -542,7 +629,7 @@ func (sp *Space) Forget(e engine.Entity) {
 	}
 }
 
-// Hash returns a hash of the loaded chunks' terrain, by definition name, and of the spatial index in order (engine.Hasher); viewer reads never change it, and entities are hashed by String, which is debug-grade.
+// Hash returns a hash of the loaded chunks' terrain, by definition name, of the spatial index in order and of the hitbox extent (engine.Hasher); viewer reads never change it, and entities are hashed by String, which is debug-grade.
 func (sp *Space) Hash() uint64 {
 	keys := sp.LoadedChunks(nil)
 	names := make([]uint64, len(sp.palette))
@@ -567,7 +654,7 @@ func (sp *Space) Hash() uint64 {
 		h = hashUint(h, uint64(math.Float32bits(p.X))|uint64(math.Float32bits(p.Y))<<32)
 		h = hashUint(h, uint64(math.Float32bits(p.Z)))
 	}
-	return h
+	return hashUint(h, uint64(math.Float32bits(sp.extent)))
 }
 
 const (

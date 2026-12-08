@@ -1,6 +1,6 @@
 # std exported API
 
-Every exported identifier in the std module, one line each. Module `github.com/BemusedVermin/achlydesa-heron/std`; each package imports only `engine`.
+Every exported identifier in the std module, one line each. Module `github.com/BemusedVermin/achlydesa-heron/std`; each package imports only `engine`, except `hexspace`, which also imports `shapes` to be a `shapes.PartSource`.
 
 ## Spaces are per engine
 
@@ -18,8 +18,8 @@ Axial hex cells on depth layers, laid out entirely by the game's `Config`: nothi
 - `const MaxChunkSize = 4096`: bounds one chunk's memory (2 bytes a cell) at 32 MiB.
 - `const MinCoord, MaxCoord = -1<<23, 1<<23-1`; `const MinLayer, MaxLayer = -32768, 32767`: the range an `engine.Cell` can hold (q and r in 24 bits each, layer in 16); `CellAt` and `Neighbors` outside it alias onto other cells.
 - `const MaxTerrains = 65535`: distinct terrain references the space keeps apart; a cell with a further one reads as open ground.
-- `func Register(r *engine.Registry, cfg Config, generate func(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[Terrain])) (Handles, error)`: validates cfg, registers components `position`, `body`, `steer`, definitions `[terrain.<name>]`, systems `hexspace.motion` then `hexspace.index` (both after `engine.Begin`, each finding the engine's instance with `From`), and calls `engine.UseSpace` with a factory, so each engine gets its own `*Space`; `generate` (shared by every engine) fills one chunk for engine `s`, looking terrain up in it; `cells[row*ChunkSize+col]` is axial cell `(cq*ChunkSize+col, cr*ChunkSize+row)`; it must depend only on its arguments and the definitions (chunks loaded at Save regenerate in Bind after Resume, others when the simulation first touches them); a zero Ref is open ground.
-- `type Handles struct { Position engine.Table[Position]; Body engine.Table[Body]; Steer engine.Table[Steer] }` (+ the Config): the registry-wide component tables, the same for every engine. Position and Body are read-only to other packages (read methods only, never Add/Remove); Steer is an input component others write directly.
+- `func Register(r *engine.Registry, cfg Config, generate func(s *engine.Engine, layer, cq, cr int32, cells []engine.Ref[Terrain])) (Handles, error)`: validates cfg, registers components `position`, `body`, `steer`, `facing`, `hitbox`, definitions `[terrain.<name>]`, systems `hexspace.motion` then `hexspace.index` (both after `engine.Begin`, each finding the engine's instance with `From`), and calls `engine.UseSpace` with a factory, so each engine gets its own `*Space`; `generate` (shared by every engine) fills one chunk for engine `s`, looking terrain up in it; `cells[row*ChunkSize+col]` is axial cell `(cq*ChunkSize+col, cr*ChunkSize+row)`; it must depend only on its arguments and the definitions (chunks loaded at Save regenerate in Bind after Resume, others when the simulation first touches them); a zero Ref is open ground.
+- `type Handles struct { Position engine.Table[Position]; Body engine.Table[Body]; Steer engine.Table[Steer]; Facing engine.Table[shapes.Facing]; Hitbox engine.Table[Hitbox] }` (+ the Config): the registry-wide component tables, the same for every engine. Position and Body are read-only to other packages (read methods only, never Add/Remove); Steer and Facing are input components others write directly; Hitbox comes from data (the game may change it).
 - `func (h Handles) Config() Config`: the layout it was registered with, for viewers.
 - `func From(s *engine.Engine) (*Space, bool)`: the engine's hexspace instance; false if its space is not one (or s is nil).
 - `func Cell(q, r, layer int32) (engine.Cell, error)`: packs a cell; an error outside the ranges above.
@@ -28,7 +28,7 @@ Axial hex cells on depth layers, laid out entirely by the game's `Config`: nothi
 - `func (sp *Space) Bind(s *engine.Engine) error`: engine.Binder; keeps the engine, reads terrain definitions and, after Resume, regenerates the chunks loaded at Save, so terrain and placement work from the end of Load or Resume. Terrain changed by Reload applies from the next tick's motion.
 - `func (sp *Space) Place(e engine.Entity, p engine.Point)`: sets e's Position (adding it if missing) within the commit that spawns e; Z is rounded to a layer.
 - `func (sp *Space) At(e engine.Entity) (engine.Point, bool)`: e's current Position; false if it has none.
-- `func (sp *Space) Near(p engine.Point, radius float32, buf []engine.Entity) []engine.Entity`: entities whose indexed position (as of the last index pass) is within `radius` (3D metres, layers `LayerSpacing` apart) of p.
+- `func (sp *Space) Near(p engine.Point, radius float32, buf []engine.Entity) []engine.Entity`: entities whose indexed position (as of the last index pass) is within `radius` (3D metres, layers `LayerSpacing` apart) of p, in index order: the order the last index pass met them (`Query1` over Position), which Snapshot keeps, so it is the same after Save/Resume. Whether the radius scans hash cells or the whole index, the order is the same.
 - `func (sp *Space) CellAt(p engine.Point) engine.Cell`: the cell containing p.
 - `func (sp *Space) Neighbors(c engine.Cell, buf []engine.Step) []engine.Step`: open adjacent cells on c's layer (cost `CellSize`), plus open cells directly above and below if c's terrain connects layers (cost `LayerSpacing`); none from a solid cell.
 - `func (sp *Space) Distance(a, b engine.Point) float32`: 3D distance in metres, Z scaled by `LayerSpacing`.
@@ -39,20 +39,27 @@ Axial hex cells on depth layers, laid out entirely by the game's `Config`: nothi
 - `func (sp *Space) LoadedChunks(buf []ChunkCoord) []ChunkCoord`: appends the chunks generated so far, ordered by layer, CR, CQ; a pure read.
 - `func (sp *Space) CellCenter(q, r int32) (x, y float32)`: a cell's centre in metres, honouring Orientation.
 - `func (sp *Space) Center(c engine.Cell) engine.Point`: `CellCenter` of the cell's q, r, with Z its layer (engine.Space).
-- `func (sp *Space) Snapshot() ([]byte, error)`: the spatial index as of its last pass and the loaded chunk coordinates, for Save.
+- `func (sp *Space) Parts(e engine.Entity, buf []shapes.Part) ([]shapes.Part, shapes.Facing)`: shapes.PartSource; if e has a Body, appends its own Hitbox (if any) then the Hitbox of each direct resource that has one and no Body, in `engine.Resources` order, and returns e's Facing (zero, meaning +X, if it has none). Nothing for an entity without a Body, so Near's bodiless part entities and a body with no hitbox are never hit. Deeper parts (a resource of a part) are positioned but not listed.
+- `func (sp *Space) Extent() float32`: shapes.PartSource; the largest `shapes.Part.Extent` of any Hitbox as of the last index pass (saved by Snapshot).
+- `func (sp *Space) Snapshot() ([]byte, error)`: the spatial index as of its last pass, the loaded chunk coordinates and the hitbox extent, for Save.
 - `func (sp *Space) Restore(data []byte) error`: rebuilds the index from what Snapshot returned and drops chunks; needs no definitions, since Bind runs after it and regenerates the chunks loaded at Save.
 - `func (sp *Space) Forget(e engine.Entity)`: engine.Forgetter; drops a despawned entity from the spatial index, so `Near` stops finding it within the same tick. It assumes e's components (its Position) are still readable during Forget, as the engine calls it before removing them.
-- `func (sp *Space) Hash() uint64`: engine.Hasher (`Engine.SpaceHash`); FNV-1a over the loaded chunks' terrain (by definition name, chunks in LoadedChunks order) and the spatial index in order. Equal after Save/Resume and unaffected by viewer reads.
+- `func (sp *Space) Hash() uint64`: engine.Hasher (`Engine.SpaceHash`); FNV-1a over the loaded chunks' terrain (by definition name, chunks in LoadedChunks order), the spatial index in order and the hitbox extent. Equal after Save/Resume and unaffected by viewer reads.
 - `func (sp *Space) SpaceQueries() uint64`: running total of Near, CellAt, Neighbors, Distance and Visible calls (engine.QueryCounter).
 - `type Position struct{ /* unexported */ }`: an entity's position; Z is its layer.
 - `func (p *Position) Point() engine.Point`: reads the position.
 - `type Body struct{ /* unexported */ }`: collision circle; template `body = { radius = 0.3 }`.
 - `func (b *Body) Radius() float32`: reads the radius in metres.
 - `func (b *Body) UnmarshalTOML(v any) error`: template decoding (needed because the field is unexported).
+- `type Hitbox struct { X, Y, Radius, HalfX, HalfY float32 }`: a part's shape relative to its owner: centre offset in the owner's frame (+X along the owner's Facing) and a circle of Radius or, when HalfX or HalfY > 0, a rectangle of those half extents turned with the owner; on a body itself the offset is from its own centre. Template `hitbox = { x = 0.2, y = 0.25, radius = 0.12 }` or `{ half_x = 0.3, half_y = 0.1 }`.
+- `func (h *Hitbox) UnmarshalTOML(v any) error`: rejects unknown keys, non-finite values, negative sizes, and radius together with half extents.
+- Facing component (`shapes.Facing`, template `facing = {}` or `facing = { cos = 0, sin = 1 }`): which way a body faces. The game writes it (for example `*sp.Facing.Get(s, e), _ = shapes.FacingTo(dx, dy)`); hexspace never derives it from Steer. An entity without one faces +X. It is an ordinary registered component, so the engine saves and hashes it.
 - `type Steer struct { X, Y, Speed float32 }`: desired planar direction (any length, normalised by motion; zero = stand still) and speed in m/s; template `steer = { speed = 1.4 }`.
 - `type Terrain struct { Solid, ConnectsLayers bool }`: `[terrain.<name>]` with `solid` and `connects_layers` keys.
 
-Tick behaviour: motion moves every entity with Position, Body and Steer by `Speed/TicksPerSecond` m along Steer's direction, unless the new circle would overlap a solid cell on its layer, in which case it does not move that tick. Then every part without a Body (an entity with a `resource_of` owner, such as a template child arm) takes the Position of the first owner up its `resource_of` chain that has a Body, else of the topmost owner with a Position; a part whose chain loops keeps its own. A part with a Body keeps its own position and is moved by motion like any other body. Index rebuilds the spatial hash from Position after motion's commit.
+Tick behaviour: motion moves every entity with Position, Body and Steer by `Speed/TicksPerSecond` m along Steer's direction, unless the new circle would overlap a solid cell on its layer, in which case it does not move that tick. Then every part without a Body (an entity with a `resource_of` owner, such as a template child arm) takes the Position of its anchor, the first owner up its `resource_of` chain that has a Body, else the topmost owner with a Position, plus, if the part has a Hitbox, the Hitbox offset turned by the anchor's Facing (`shapes.Facing.Rotate`, so a query computes the same float32 centre); a part whose chain loops keeps its own. It reads only anchors, which this loop never moves, so the result does not depend on iteration order, and it allocates nothing. A part with a Body keeps its own position and is moved by motion like any other body. Index rebuilds the spatial hash from Position after motion's commit and recomputes Extent.
+
+Hit location: `var q shapes.Query; hits, err = q.ArcParts(c, sp, reach, arc, hits[:0])` with `sp, _ := hexspace.From(c.Engine)` (the Space is both the `engine.Space` and the `shapes.PartSource`). gridspace has no Facing or parts: its entities have no components to hang them on; a grid game can implement `shapes.PartSource` itself.
 
 ## std/gridspace
 
@@ -92,10 +99,26 @@ Both `Hash` implementations are debug-grade (they allocate; `Engine.SpaceHash` i
 
 ## std/shapes
 
-Works over any `engine.Space`, using `Near` and `At`; with no space, or an agent the space has not placed, both functions return buf unchanged. Results follow the result-buffer rule.
+Works over any `engine.Space`, using `Near` and `At`; with no space, or an agent the space has not placed, the agent queries return buf unchanged. Results follow the result-buffer rule. The geometry is pure: float32 in and out, float64 inside, no atan2, no allocation, no globals, errors rather than panics; every sum of products converts each product to float64 so no platform may fuse it into an FMA.
 
-- `func Arc(c *engine.Ctx, reach, arc float32, buf []engine.Entity) []engine.Entity`: entities other than `c.Agent` within `reach` of the agent (via `Space.Near`) whose planar direction from the agent is within `arc` degrees centred on the direction to `c.Intent.Aim`; an entity at the agent's own planar point counts as inside; returns buf unchanged if the aim equals the agent's position.
-- `func Circle(c *engine.Ctx, radius float32, buf []engine.Entity) []engine.Entity`: entities other than `c.Agent` within `radius` of the agent.
+- `func Arc(c *engine.Ctx, reach, arc float32, buf []engine.Entity) []engine.Entity`: entities other than `c.Agent` within `reach` of the agent (via `Space.Near`) whose planar direction from the agent is within `arc` degrees centred on the direction to `c.Intent.Aim`; an entity at the agent's own planar point counts as inside; returns buf unchanged if the aim equals the agent's position. (Unchanged.)
+- `func Circle(c *engine.Ctx, radius float32, buf []engine.Entity) []engine.Entity`: entities other than `c.Agent` within `radius` of the agent. (Unchanged.)
+- `type Facing struct { Cos, Sin float32 }` (toml `cos`, `sin`): a direction as cos/sin of its angle from +X; the zero Facing faces +X and any other is normalised where used.
+- `func FacingTo(x, y float32) (Facing, bool)`: the unit facing along (x, y); false for a zero or non-finite direction.
+- `func (f Facing) Rotate(x, y float32) (float32, float32)`: turns a vector from the facing's frame (+X ahead) into the plane's.
+- `type Sector struct{ /* unexported */ }`: a closed circular sector; build once per swing and reuse.
+- `func NewSector(apex engine.Point, aimX, aimY, reach, arc float32) (Sector, error)`: aim is a direction of any non-zero length; arc in degrees, 360 or more is a disc, 0 is a segment, over 180 is a reflex sector; reach 0 is the apex point. Error for a non-finite apex, a zero or non-finite aim, or a negative or non-finite reach or arc. The apex's Z is used only for Near.
+- `func (s *Sector) Apex() engine.Point`; `func (s *Sector) Reach() float32`.
+- `func (s *Sector) HitsCircle(cx, cy, r float32) bool`: closed sector vs closed circle; false for a negative or NaN radius.
+- `func (s *Sector) HitsRect(cx, cy, hx, hy float32, f Facing) bool`: closed sector vs the closed rectangle centred on (cx, cy) with half extents hx along f and hy across it; exact (corner-in-sector, apex-in-rectangle, side-vs-radius and side-vs-arc tests), checked against a brute-force sampled grid.
+- `func CircleHitsCircle(ax, ay, ar, bx, by, br float32) bool`; `func CircleHitsRect(cx, cy, r, rx, ry, hx, hy float32, f Facing) bool`.
+- `type Part struct { Entity engine.Entity; X, Y, Radius, HalfX, HalfY float32 }`: one hittable piece of a body: its entity, its centre's offset from the body's centre in the body's frame, and a circle of Radius or, when HalfX or HalfY > 0, a rectangle turned with the body.
+- `func (p Part) Rect() bool`; `func (p Part) Extent() float32`: offset length plus radius (or half diagonal).
+- `type Hit struct{ Entity, Part engine.Entity }`: the body Near found and the part struck.
+- `type PartSource interface { Parts(e engine.Entity, buf []Part) ([]Part, Facing); Extent() float32 }`: supplies a body's parts in a fixed order and its facing (none for a non-body), and a bound on every part's Extent. `*hexspace.Space` implements it.
+- `type Query struct{ /* unexported */ }`: the reusable buffers the part queries need, so they allocate nothing once warm; the zero value is ready; keep one per caller.
+- `func (q *Query) SectorParts(sp engine.Space, src PartSource, s *Sector, skip engine.Entity, buf []Hit) []Hit`: walks `sp.Near(apex, reach + src.Extent())` (rounded up one ulp), skips `skip`, and appends a Hit for each part the sector touches: bodies in Near order, each body's parts in src's order. A part's centre is `sp.At(body)` plus its offset turned by the body's facing (`Facing.Rotate`); a rectangle also turns with it. The test is planar.
+- `func (q *Query) ArcParts(c *engine.Ctx, src PartSource, reach, arc float32, buf []Hit) ([]Hit, error)`: SectorParts for the agent's swing, at the agent's position, aimed at `c.Intent.Aim`, skipping the agent; buf unchanged (nil error) with no space, an unplaced agent or an aim at the agent's own planar point; the NewSector error for a bad reach or arc.
 
 ## std/modifiers
 
