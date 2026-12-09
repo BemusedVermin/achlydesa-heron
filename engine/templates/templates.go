@@ -1,4 +1,4 @@
-// Package templates owns the entity templates data files declare and spawning from them: components, children, triggers, agents, mode scope and placement in the space.
+// Package templates owns the entity templates data files declare and spawning from them: components, children, triggers, agents and mode scope.
 package templates
 
 import (
@@ -8,14 +8,13 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/privilege"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
 	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
 
 // reservedKeys are the keys of a template section that name something other than a component.
-var reservedKeys = []string{"policy", "every_tick", "scope", "child", "trigger", "place"}
+var reservedKeys = []string{"policy", "every_tick", "scope", "child", "trigger"}
 
-// TemplateDefinition spawns an entity with its components, children, triggers, mode scope and whether the space places it.
+// TemplateDefinition spawns an entity with its components, children, triggers and mode scope.
 type TemplateDefinition struct {
 	policy     uint16
 	everyTick  bool
@@ -24,7 +23,6 @@ type TemplateDefinition struct {
 	triggers   []core.Reference[actions.TriggerDefinition]
 	scope      core.ModeID
 	scoped     bool
-	unplaced   bool // place = false: the space never places the entity
 }
 
 type templateValue struct {
@@ -53,7 +51,9 @@ type Handles struct {
 
 // Register registers the spawned component and the template definition kind, and reserves the template keys that are not components.
 func Register(h *Handles, tables *world.Schema, kinds *content.Schema) error {
-	tables.Reserve(reservedKeys...)
+	if err := tables.Reserve(reservedKeys...); err != nil {
+		return err
+	}
 	var err error
 	if h.Spawned, err = world.CoreComponent[Spawned](privilege.Token{}, tables, "spawned"); err != nil {
 		return err
@@ -69,7 +69,6 @@ type Dependencies struct {
 	Content         *content.Definitions
 	Log             *world.Log
 	Modes           *world.Modes
-	Space           *space.Host
 	Actions         *actions.Actions
 	Triggers        *actions.TriggerIndex
 	Fail            func(error) // records an error met during the tick
@@ -96,20 +95,19 @@ func New(h Handles, dependencies Dependencies) (*Templates, error) {
 }
 
 // Spawn returns a new entity now and queues its template's components, which Table.Add calls made after it override.
-func (t *Templates) Spawn(ref core.Reference[TemplateDefinition], at core.Point) (core.Entity, error) {
+func (t *Templates) Spawn(ref core.Reference[TemplateDefinition]) (core.Entity, error) {
 	e, err := t.dependencies.WorldController.Spawn()
 	if err != nil {
 		return core.Entity{}, err
 	}
-	t.dependencies.Log.Queue(world.Command{Kind: world.CommandSpawn, Table: ref.Kind(), Index: ref.ID(), Entity: e, At: at})
+	t.dependencies.Log.Queue(world.Command{Kind: world.CommandSpawn, Table: ref.Kind(), Index: ref.ID(), Entity: e})
 	return e, nil
 }
 
 func (t *Templates) applySpawn(c world.Command) error {
 	if t.dependencies.World.Alive(c.Entity) {
 		ref := core.MakeReference[TemplateDefinition](privilege.Token{}, c.Table, c.Index)
-		t.build(c.Entity, ref, c.At)
-		t.place(c.Entity, ref, c.At)
+		t.build(c.Entity, ref)
 	}
 	return nil
 }
@@ -126,7 +124,7 @@ func (t *Templates) restoreCommand(s world.SavedCommand) (world.Command, error) 
 	return world.Command{Table: t.Kind, Index: id}, nil
 }
 
-func (t *Templates) build(e core.Entity, ref core.Reference[TemplateDefinition], at core.Point) {
+func (t *Templates) build(e core.Entity, ref core.Reference[TemplateDefinition]) {
 	def := content.Get(t.dependencies.Content, ref)
 	if def == nil {
 		return
@@ -147,16 +145,9 @@ func (t *Templates) build(e core.Entity, ref core.Reference[TemplateDefinition],
 	}
 	for _, ch := range def.children {
 		child := w.Create()
-		t.build(child, ch.template, at)
-		t.place(child, ch.template, at)
+		t.build(child, ch.template)
 		if ch.relation != 0 {
 			t.dependencies.Fail(w.Relate(child, e, ch.relation-1))
 		}
-	}
-}
-
-func (t *Templates) place(e core.Entity, ref core.Reference[TemplateDefinition], at core.Point) {
-	if def := content.Get(t.dependencies.Content, ref); def == nil || !def.unplaced {
-		t.dependencies.Space.Place(e, at)
 	}
 }

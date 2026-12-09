@@ -4,8 +4,6 @@ import (
 	"math"
 	"strings"
 	"testing"
-
-	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 )
 
 func TestOptionsValidate(t *testing.T) {
@@ -32,7 +30,7 @@ func TestOptionsValidate(t *testing.T) {
 		{"pin and pan share a button", func(o *Options) { o.Mouse.Pan = o.Mouse.Pin }, "Mouse.Pan"},
 		{"zero refresh", func(o *Options) { o.Layout.RefreshFrames = 0 }, "Layout.RefreshFrames"},
 		{"zero stats window", func(o *Options) { o.Stats.Window = 0 }, "Stats.Window"},
-		{"queue below a tick's input", func(o *Options) { o.Input.QueueCap = core.MaxInputActions - 1 }, "Input.QueueCap"},
+		{"zero queue", func(o *Options) { o.Input.QueueCap = 0 }, "Input.QueueCap"},
 	}
 	for _, c := range cases {
 		o := DefaultOptions()

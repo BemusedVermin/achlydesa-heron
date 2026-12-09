@@ -87,7 +87,7 @@ func register(r *engine.Registry) error {
 
 var near []core.Entity
 
-func duel(c *rules.Context, buf []actions.Intent) []actions.Intent {
+func duel(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
 	d := duelists.Get(c.World, c.Agent)
 	flat := flatOf(c.Environment)
 	at, _ := flat.At(c.Agent)
@@ -96,30 +96,30 @@ func duel(c *rules.Context, buf []actions.Intent) []actions.Intent {
 		if other == c.Agent || !integrity.Has(c.World, other) {
 			continue
 		}
-		to, _ := flat.At(other)
-		return append(buf, actions.Intent{Agent: c.Agent, Target: other, Action: d.Strike, Aim: to})
+		return append(buf, actions.Intent{Agent: c.Agent, Action: d.Strike, Object: other}), nil
 	}
-	return buf
+	return buf, nil
 }
 
-func inReach(c *rules.Context, p InReach) bool {
+func inReach(c *rules.Context, p InReach) (bool, error) {
 	flat := flatOf(c.Environment)
 	from, ok1 := flat.At(c.Agent)
-	to, ok2 := flat.At(c.Intent.Target)
-	return ok1 && ok2 && flat.Distance(from, to) <= p.Reach
+	to, ok2 := flat.At(c.Intent.Object)
+	return ok1 && ok2 && flat.Distance(from, to) <= p.Reach, nil
 }
 
-func freeArm(c *rules.Context, _ struct{}, claims *actions.Claims) {
+func freeArm(c *rules.Context, _ struct{}, claims *actions.Claims) error {
 	for part := range c.World.Resources(c.Agent) {
 		l := limbs.Get(c.World, part)
 		if l != nil && l.Arm && c.Actions.Free(part) {
 			claims.Own = append(claims.Own, part)
-			return
+			return nil
 		}
 	}
+	return nil
 }
 
-func arcHit(c *rules.Context, p ArcHit) {
+func arcHit(c *rules.Context, p ArcHit) error {
 	flat := flatOf(c.Environment)
 	at, _ := flat.At(c.Agent)
 	near = flat.Near(at, p.Reach, near[:0])
@@ -137,9 +137,11 @@ func arcHit(c *rules.Context, p ArcHit) {
 			broken.Emit(c.Events, Broken{Part: e})
 		}
 	}
+	return nil
 }
 
-func onBroken(c *rules.Context, b Broken) {
+func onBroken(c *rules.Context, b Broken) error {
 	c.World.Despawn(b.Part)
 	falls.Present(c.Events, Fell{Who: b.Part})
+	return nil
 }

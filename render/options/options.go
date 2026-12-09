@@ -7,7 +7,6 @@ import (
 	"math"
 	"strings"
 
-	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
@@ -31,9 +30,9 @@ type Options struct {
 
 // CameraOptions bounds and steps the camera.
 type CameraOptions struct {
-	// MinScale is the smallest zoom, in pixels per metre; must be > 0.
+	// MinScale is the smallest zoom, in pixels per world unit; must be > 0.
 	MinScale float32
-	// MaxScale is the largest zoom, in pixels per metre; must be >= MinScale.
+	// MaxScale is the largest zoom, in pixels per world unit; must be >= MinScale.
 	MaxScale float32
 	// StartScale replaces Viewer.Camera.Scale when that is 0 or less at Update; must lie in [MinScale, MaxScale].
 	StartScale float32
@@ -95,9 +94,9 @@ type LayoutOptions struct {
 	RefreshFrames int
 }
 
-// InputOptions bounds the queue of input actions waiting to be stepped.
+// InputOptions bounds the queue of input events waiting to be injected.
 type InputOptions struct {
-	// QueueCap is the most input actions the viewer holds for later ticks (while paused, or beyond core.MaxInputActions a tick); actions past it are dropped and reported in the overlay. The queue is allocated once at this size; must be >= core.MaxInputActions.
+	// QueueCap is the most input events the viewer holds for later ticks (while paused, or beyond the engine's InputLimit a tick); events past it are dropped and reported in the overlay. The queue is allocated once at this size; must be > 0.
 	QueueCap int
 }
 
@@ -198,8 +197,8 @@ func (o Options) Validate() error {
 	if o.Layout.RefreshFrames <= 0 {
 		bad("Layout.RefreshFrames", "> 0", o.Layout.RefreshFrames)
 	}
-	if o.Input.QueueCap < core.MaxInputActions {
-		bad("Input.QueueCap", fmt.Sprintf(">= core.MaxInputActions (%d)", core.MaxInputActions), o.Input.QueueCap)
+	if o.Input.QueueCap <= 0 {
+		bad("Input.QueueCap", "> 0", o.Input.QueueCap)
 	}
 	if o.Stats.Window <= 0 {
 		bad("Stats.Window", "> 0", o.Stats.Window)

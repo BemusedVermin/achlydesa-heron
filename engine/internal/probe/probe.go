@@ -1,11 +1,11 @@
-// Package probe owns the clock, the per-system and per-function timings and the per-tick counters.
+// Package probe owns the clock, the per-system and per-function timings, the per-tick counters and the modules' counters.
 package probe
 
 import (
 	"time"
 
-	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/privilege"
+	"github.com/BemusedVermin/achlydesa-heron/engine/module"
 )
 
 // Timing is how long one system, excluding the commit after it, or one registered function took in the last tick.
@@ -19,7 +19,12 @@ type Counters struct {
 	ActionsStarted int // actions that started
 	ActionsEnded   int // actions that stopped running, after their last phase or interrupted
 	WheelSize      int // timing-wheel entries at the end of the tick, including stale ones of interrupted actions
-	SpaceQueries   int // queries the space instance answered since the previous tick ended, as its QueryCounter reports; 0 if it does not implement one
+}
+
+// ModuleCount is how much one of a module's running totals grew from the end of the previous tick to the end of the last.
+type ModuleCount struct {
+	Module, Name string
+	Count        int
 }
 
 // Probe holds the clock, the timings and the counters; the subsystems that run user code time it with it.
@@ -30,8 +35,15 @@ type Probe struct {
 	commit    time.Duration
 	counting  Counters
 	counters  Counters
-	queries   core.QueryCounter
-	seen      uint64
+	sources   []source
+	totals    []uint64 // every module total as of the last mark, in source order
+	counts    []ModuleCount
+	scratch   []module.Count
+}
+
+type source struct {
+	module  string
+	counter module.Counter
 }
 
 type slot struct {
@@ -93,26 +105,39 @@ func (p *Probe) Counting(_ privilege.Token) *Counters { return &p.counting }
 // Counters returns the last completed tick's counters.
 func (p *Probe) Counters() Counters { return p.counters }
 
-// CountQueries sets the instance whose queries the SpaceQueries counter reports, or none.
-func (p *Probe) CountQueries(_ privilege.Token, q core.QueryCounter) {
-	p.queries = q
-	p.MarkQueries(privilege.Token{})
+// AddCounter adds a module whose running totals the probe reports.
+func (p *Probe) AddCounter(_ privilege.Token, name string, c module.Counter) {
+	p.sources = append(p.sources, source{module: name, counter: c})
 }
 
-// MarkQueries returns how many queries the space instance answered since the last mark, and marks.
-func (p *Probe) MarkQueries(_ privilege.Token) int {
-	if p.queries == nil {
-		return 0
+// Mark takes every module's totals as the base of the next tick's counts, without counting them.
+func (p *Probe) Mark(_ privilege.Token) { p.mark(false) }
+
+// mark reads every module's totals into totals and, if count, the growth since the last mark into counts.
+func (p *Probe) mark(count bool) {
+	p.counts = p.counts[:0]
+	at := 0
+	for _, s := range p.sources {
+		p.scratch = s.counter.Counters(p.scratch[:0])
+		for _, c := range p.scratch {
+			if at == len(p.totals) {
+				p.totals = append(p.totals, c.Total)
+			}
+			if count {
+				p.counts = append(p.counts, ModuleCount{Module: s.module, Name: c.Name, Count: int(c.Total - p.totals[at])})
+			}
+			p.totals[at] = c.Total
+			at++
+		}
 	}
-	n := p.queries.SpaceQueries()
-	d := n - p.seen
-	p.seen = n
-	return int(d)
 }
+
+// ModuleCounters appends the last completed tick's module counts, modules in registration order and each module's in the order it reports them.
+func (p *Probe) ModuleCounters(buf []ModuleCount) []ModuleCount { return append(buf, p.counts...) }
 
 // EndTick finishes the tick's counters, taking the timing wheel's size.
 func (p *Probe) EndTick(_ privilege.Token, wheelSize int) {
 	p.counting.WheelSize = wheelSize
-	p.counting.SpaceQueries = p.MarkQueries(privilege.Token{})
+	p.mark(true)
 	p.counters, p.counting = p.counting, Counters{}
 }

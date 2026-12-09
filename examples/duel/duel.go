@@ -7,8 +7,8 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/events"
+	"github.com/BemusedVermin/achlydesa-heron/engine/module"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
 	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 	"github.com/BemusedVermin/achlydesa-heron/render/scene"
 	"github.com/hajimehoshi/ebiten/v2"
@@ -59,7 +59,7 @@ var (
 )
 
 func register(r *engine.Registry) error {
-	if err := space.Use(r.Space(), func() core.Space { return &flatSpace{} }); err != nil {
+	if err := module.Register(r.Modules(), "flat", func() *flatSpace { return &flatSpace{} }); err != nil {
 		return err
 	}
 	var err error
@@ -91,45 +91,48 @@ func register(r *engine.Registry) error {
 	if err := rules.Policy(r.Rules(), "duel", duel); err != nil {
 		return err
 	}
-	return rules.On(r.Rules(), broken, func(c *rules.Context, b Broken) { c.World.Despawn(b.Part) }, 0)
+	return rules.On(r.Rules(), broken, func(c *rules.Context, b Broken) error {
+		c.World.Despawn(b.Part)
+		return nil
+	}, 0)
 }
 
 var near []core.Entity
 
-func duel(c *rules.Context, buf []actions.Intent) []actions.Intent {
+func duel(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
 	d := duelists.Get(c.World, c.Agent)
-	flat := flatOf(c.Space)
+	flat := flatOf(c.Modules)
 	at, _ := flat.At(c.Agent)
 	near = flat.Near(at, seekRadius, near[:0])
 	for _, other := range near {
 		if other == c.Agent || !integrity.Has(c.World, other) {
 			continue
 		}
-		to, _ := flat.At(other)
-		return append(buf, actions.Intent{Agent: c.Agent, Target: other, Action: d.Strike, Aim: to})
+		return append(buf, actions.Intent{Agent: c.Agent, Action: d.Strike, Object: other}), nil
 	}
-	return buf
+	return buf, nil
 }
 
-func inReach(c *rules.Context, p InReach) bool {
-	flat := flatOf(c.Space)
+func inReach(c *rules.Context, p InReach) (bool, error) {
+	flat := flatOf(c.Modules)
 	from, ok1 := flat.At(c.Agent)
-	to, ok2 := flat.At(c.Intent.Target)
-	return ok1 && ok2 && flat.Distance(from, to) <= p.Reach
+	to, ok2 := flat.At(c.Intent.Object)
+	return ok1 && ok2 && flat.Distance(from, to) <= p.Reach, nil
 }
 
-func freeArm(c *rules.Context, _ struct{}, claims *actions.Claims) {
+func freeArm(c *rules.Context, _ struct{}, claims *actions.Claims) error {
 	for part := range c.World.Resources(c.Agent) {
 		l := limbs.Get(c.World, part)
 		if l != nil && l.Arm && c.Actions.Free(part) {
 			claims.Own = append(claims.Own, part)
-			return
+			return nil
 		}
 	}
+	return nil
 }
 
-func arcHit(c *rules.Context, p ArcHit) {
-	flat := flatOf(c.Space)
+func arcHit(c *rules.Context, p ArcHit) error {
+	flat := flatOf(c.Modules)
 	at, _ := flat.At(c.Agent)
 	near = flat.Near(at, p.Reach, near[:0])
 	for _, e := range near {
@@ -146,13 +149,14 @@ func arcHit(c *rules.Context, p ArcHit) {
 			broken.Emit(c.Events, Broken{Part: e})
 		}
 	}
+	return nil
 }
 
 // The scene's look and the policy's reach: the example's game choices.
 const (
-	seekRadius   = 1.2 // metres within which a walker picks a target
+	seekRadius   = 1.2 // world units within which a walker picks a target
 	flashTicks   = 6   // ticks a struck walker flashes
-	spriteRadius = 0.3 // walker sprite radius, metres
+	spriteRadius = 0.3 // walker sprite radius, world units
 )
 
 var flashColor = color.RGBA{R: 255, G: 255, B: 255, A: 255}
@@ -162,7 +166,8 @@ type duelScene struct {
 	struck map[core.Entity]uint64
 }
 
-func (sc *duelScene) Input(_ *engine.Engine, _ scene.Camera, _, _ int, buf []core.InputAction) []core.InputAction {
+// Input injects nothing: the duel takes no input.
+func (sc *duelScene) Input(_ *engine.Engine, _ scene.Camera, _, _ int, buf []struct{}) []struct{} {
 	return buf
 }
 
@@ -176,7 +181,7 @@ func (sc *duelScene) Stepped(s *engine.Engine) {
 func (sc *duelScene) DrawUI(*engine.Engine, *ebiten.Image, scene.Camera) {}
 
 func (sc *duelScene) Sprites(s *engine.Engine, buf []scene.Sprite) []scene.Sprite {
-	flat := flatOf(s.Space)
+	flat := flatOf(s.Modules)
 	for e, in := range world.Query1(s.World, integrity) {
 		at, ok := flat.At(e)
 		if !ok {
@@ -189,7 +194,7 @@ func (sc *duelScene) Sprites(s *engine.Engine, buf []scene.Sprite) []scene.Sprit
 			f := max(min(in.Value/in.Max, 1), 0)
 			col.R, col.G = uint8(255*(1-f)), uint8(255*f)
 		}
-		buf = append(buf, scene.Sprite{Entity: e, At: at, Radius: spriteRadius, Color: col})
+		buf = append(buf, scene.Sprite{Entity: e, At: scene.Vector{X: at.X, Y: at.Y}, Radius: spriteRadius, Color: col})
 	}
 	return buf
 }

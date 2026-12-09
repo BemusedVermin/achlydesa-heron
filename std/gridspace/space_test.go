@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
+	"github.com/BemusedVermin/achlydesa-heron/physics/geometry"
 )
 
 const terrainData = `
@@ -28,9 +30,6 @@ solid = true
 opaque = true
 
 [template.dot]
-
-[template.ghost]
-place = false
 `
 
 var smallConfig = Config{CellSize: 2, Width: 10, Height: 8, Moves: Eight, Corners: NoCutting, Metric: Euclidean}
@@ -64,7 +63,7 @@ func smallSpace(t *testing.T, config Config) (*Space, *engine.Engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp, ok := From(s.Space)
+	sp, ok := From(s.Modules)
 	if !ok {
 		t.Fatal("the engine's space is not a gridspace")
 	}
@@ -98,27 +97,27 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
-func has(steps []core.Step, x, y int32) bool {
-	return slices.ContainsFunc(steps, func(s core.Step) bool { return s.To == Cell(x, y) })
+func has(steps []Step, x, y int32) bool {
+	return slices.ContainsFunc(steps, func(s Step) bool { return s.To == MakeCell(x, y) })
 }
 
 func TestNeighbors(t *testing.T) {
 	four := smallConfig
 	four.Moves = Four
 	sp, _ := smallSpace(t, four)
-	if got := sp.Neighbors(Cell(3, 4), nil); len(got) != 3 || has(got, 4, 4) || got[0].Cost != 2 {
+	if got := sp.Neighbors(MakeCell(3, 4), nil); len(got) != 3 || has(got, 4, 4) || got[0].Cost != 2 {
 		t.Fatalf("Four moves from (3,4) beside the wall: %v", got)
 	}
-	if got := sp.Neighbors(Cell(0, 0), nil); len(got) != 2 {
+	if got := sp.Neighbors(MakeCell(0, 0), nil); len(got) != 2 {
 		t.Fatalf("the corner cell has %d moves, want 2", len(got))
 	}
-	if got := sp.Neighbors(Cell(4, 0), nil); len(got) != 0 {
+	if got := sp.Neighbors(MakeCell(4, 0), nil); len(got) != 0 {
 		t.Fatalf("a solid cell has moves %v", got)
 	}
-	if got := sp.Neighbors(Cell(6, 3), nil); !has(got, 7, 3) {
+	if got := sp.Neighbors(MakeCell(6, 3), nil); !has(got, 7, 3) {
 		t.Fatal("smoke is opaque, not solid, yet cannot be entered")
 	}
-	if got := sp.Neighbors(Cell(6, 1), nil); has(got, 7, 1) {
+	if got := sp.Neighbors(MakeCell(6, 1), nil); has(got, 7, 1) {
 		t.Fatal("glass is solid, yet can be entered")
 	}
 
@@ -130,10 +129,10 @@ func TestNeighbors(t *testing.T) {
 		config := smallConfig
 		config.Corners = c.corners
 		sp, _ := smallSpace(t, config)
-		if got := has(sp.Neighbors(Cell(3, 5), nil), 4, 6); got != c.oneWall {
+		if got := has(sp.Neighbors(MakeCell(3, 5), nil), 4, 6); got != c.oneWall {
 			t.Errorf("corners %d: diagonal past one wall allowed = %v", c.corners, got)
 		}
-		if got := has(sp.Neighbors(Cell(1, 2), nil), 2, 1); got != c.both {
+		if got := has(sp.Neighbors(MakeCell(1, 2), nil), 2, 1); got != c.both {
 			t.Errorf("corners %d: diagonal between two walls allowed = %v", c.corners, got)
 		}
 	}
@@ -145,7 +144,7 @@ func TestNeighbors(t *testing.T) {
 		config := smallConfig
 		config.Metric = c.m
 		sp, _ := smallSpace(t, config)
-		for _, st := range sp.Neighbors(Cell(6, 6), nil) {
+		for _, st := range sp.Neighbors(MakeCell(6, 6), nil) {
 			x, y := Coordinates(st.To)
 			want := float32(2)
 			if x != 6 && y != 6 {
@@ -155,7 +154,7 @@ func TestNeighbors(t *testing.T) {
 				t.Fatalf("metric %d: step to (%d,%d) costs %v, want %v", c.m, x, y, st.Cost, want)
 			}
 		}
-		if d := sp.Distance(core.Point{}, core.Point{X: 3, Y: 4}); math.Abs(float64(d)-map[Metric]float64{Euclidean: 5, Manhattan: 7, Chebyshev: 4}[c.m]) > 1e-5 {
+		if d := sp.Distance(geometry.Point{}, geometry.Point{X: 3, Y: 4}); math.Abs(float64(d)-map[Metric]float64{Euclidean: 5, Manhattan: 7, Chebyshev: 4}[c.m]) > 1e-5 {
 			t.Fatalf("metric %d: Distance = %v", c.m, d)
 		}
 	}
@@ -163,7 +162,7 @@ func TestNeighbors(t *testing.T) {
 
 func TestVisible(t *testing.T) {
 	sp, _ := smallSpace(t, smallConfig)
-	at := func(x, y int32) core.Point { return sp.Center(Cell(x, y)) }
+	at := func(x, y int32) geometry.Point { return sp.Center(MakeCell(x, y)) }
 	for _, c := range []struct {
 		x0, y0, x1, y1 int32
 		want           bool
@@ -179,7 +178,7 @@ func TestVisible(t *testing.T) {
 			t.Errorf("Visible (%d,%d) to (%d,%d) = %v, want %v", c.x0, c.y0, c.x1, c.y1, got, c.want)
 		}
 	}
-	if sp.Visible(at(0, 0), core.Point{X: -1, Y: 1}) {
+	if sp.Visible(at(0, 0), geometry.Point{X: -1, Y: 1}) {
 		t.Fatal("saw a point outside the bounds")
 	}
 	rng := rand.New(rand.NewPCG(1, 1))
@@ -191,48 +190,45 @@ func TestVisible(t *testing.T) {
 	}
 }
 
-func TestPlaceNearForget(t *testing.T) {
+func TestPlaceNearDespawn(t *testing.T) {
 	sp, s := smallSpace(t, smallConfig)
 	dot, _ := content.Lookup[templates.TemplateDefinition](s.Content, "dot")
-	ghost, _ := content.Lookup[templates.TemplateDefinition](s.Content, "ghost")
-	spawn := func(tmpl core.Reference[templates.TemplateDefinition], x, y float32) core.Entity {
-		e, err := s.Templates.Spawn(tmpl, core.Point{X: x, Y: y})
+	spawn := func(x, y float32) core.Entity {
+		e, err := s.Templates.Spawn(dot)
 		if err != nil {
 			t.Fatal(err)
 		}
+		sp.Place(e, geometry.Point{X: x, Y: y})
 		return e
 	}
-	a, b, c := spawn(dot, 1, 1), spawn(dot, 1.9, 0.1), spawn(dot, 7, 1)
-	out, g := spawn(dot, -1, 1), spawn(ghost, 1, 1)
-	if err := s.Step(core.Input{}); err != nil {
+	a, b, c := spawn(1, 1), spawn(1.9, 0.1), spawn(7, 1)
+	out := spawn(-1, 1)
+	if err := s.Step(); err != nil {
 		t.Fatal(err)
 	}
-	if p, ok := sp.At(b); !ok || p != (core.Point{X: 1, Y: 1}) {
+	if p, ok := sp.At(b); !ok || p != (geometry.Point{X: 1, Y: 1}) {
 		t.Fatalf("At(b) = %+v, %v; want the centre of cell (0,0)", p, ok)
 	}
 	if _, ok := sp.At(out); ok {
 		t.Fatal("an entity spawned outside the bounds was placed")
 	}
-	if _, ok := sp.At(g); ok {
-		t.Fatal("a place = false template was placed")
-	}
-	if got := sp.Near(core.Point{X: 1, Y: 1}, 6, nil); !slices.Equal(got, []core.Entity{a, b, c}) {
+	if got := sp.Near(geometry.Point{X: 1, Y: 1}, 6, nil); !slices.Equal(got, []core.Entity{a, b, c}) {
 		t.Fatalf("Near = %v, want %v", got, []core.Entity{a, b, c})
 	}
 	if sp.Move(a, 4, 0) || !sp.Move(a, 3, 0) {
 		t.Fatal("Move entered a wall or refused an open cell")
 	}
-	if got := sp.Near(core.Point{X: 1, Y: 1}, 6, nil); !slices.Equal(got, []core.Entity{b, c, a}) {
+	if got := sp.Near(geometry.Point{X: 1, Y: 1}, 6, nil); !slices.Equal(got, []core.Entity{b, c, a}) {
 		t.Fatalf("after the move Near = %v, want %v", got, []core.Entity{b, c, a})
 	}
 	s.World.Despawn(b)
-	if err := s.Step(core.Input{}); err != nil {
+	if err := s.Step(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := sp.At(b); ok || slices.Contains(sp.Near(core.Point{}, 100, nil), b) || slices.Contains(sp.Entities(nil), b) {
+	if _, ok := sp.At(b); ok || slices.Contains(sp.Near(geometry.Point{}, 100, nil), b) || slices.Contains(sp.Entities(nil), b) {
 		t.Fatal("a despawned entity is still in the grid")
 	}
-	if sp.SpaceQueries() == 0 {
+	if n := sp.Counters(nil); len(n) != 1 || n[0].Total == 0 {
 		t.Fatal("no queries counted")
 	}
 }
@@ -268,12 +264,12 @@ func walkRegistry(t testing.TB) *engine.Registry {
 	if err := Register(r, walkConfig, walkGen); err != nil {
 		t.Fatal(err)
 	}
-	var steps []core.Step
+	var steps []Step
 	var near []core.Entity
-	err := rules.Policy(r.Rules(), "walk", func(c *rules.Context, buf []actions.Intent) []actions.Intent {
-		sp, ok := From(c.Space)
+	err := rules.Policy(r.Rules(), "walk", func(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
+		sp, ok := From(c.Modules)
 		if !ok {
-			return buf
+			return buf, nil
 		}
 		p, _ := sp.At(c.Agent)
 		near = sp.Near(p, 3, near[:0])
@@ -282,7 +278,7 @@ func walkRegistry(t testing.TB) *engine.Registry {
 			x, y := Coordinates(steps[c.Rand.IntN(len(steps))].To)
 			sp.Move(c.Agent, x, y)
 		}
-		return buf
+		return buf, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -299,15 +295,18 @@ func loadWalk(t testing.TB, r *engine.Registry, seed uint64) *engine.Engine {
 		t.Fatal(err)
 	}
 	tmpl, _ := content.Lookup[templates.TemplateDefinition](s.Content, "walker")
+	sp, _ := From(s.Modules)
 	setup := rand.New(rand.NewPCG(seed, 1))
 	for n := 0; n < 300; {
 		x, y := setup.Int32N(64), setup.Int32N(64)
 		if !walkOpen(x, y) {
 			continue
 		}
-		if _, err := s.Templates.Spawn(tmpl, core.Point{X: float32(x) + 0.5, Y: float32(y) + 0.5}); err != nil {
+		e, err := s.Templates.Spawn(tmpl)
+		if err != nil {
 			t.Fatal(err)
 		}
+		sp.Place(e, geometry.Point{X: float32(x) + 0.5, Y: float32(y) + 0.5})
 		n++
 	}
 	return s
@@ -316,7 +315,7 @@ func loadWalk(t testing.TB, r *engine.Registry, seed uint64) *engine.Engine {
 func step(t testing.TB, s *engine.Engine, n int) {
 	t.Helper()
 	for range n {
-		if err := s.Step(core.Input{}); err != nil {
+		if err := s.Step(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -324,18 +323,18 @@ func step(t testing.TB, s *engine.Engine, n int) {
 
 func hashes(t testing.TB, s *engine.Engine) [2]uint64 {
 	t.Helper()
-	sh, ok := s.Space.Hash()
+	sp, ok := From(s.Modules)
 	if !ok {
-		t.Fatal("gridspace has no SpaceHash")
+		t.Fatal("no gridspace")
 	}
-	return [2]uint64{s.Hash(), sh}
+	return [2]uint64{s.Hash(), sp.Hash()}
 }
 
 func TestWalkDeterminism(t *testing.T) {
 	run := func(seed uint64) [2]uint64 {
 		s := loadWalk(t, walkRegistry(t), seed)
 		step(t, s, 1000)
-		sp, _ := From(s.Space)
+		sp, _ := From(s.Modules)
 		for _, e := range sp.Entities(nil) {
 			if x, y, _ := sp.CellOf(e); !walkOpen(x, y) {
 				t.Fatalf("a walker stands in wall cell (%d,%d)", x, y)
@@ -375,6 +374,23 @@ func TestWalkSaveResume(t *testing.T) {
 	}
 }
 
+func TestResumeRefusesAnotherConfig(t *testing.T) {
+	_, s := smallSpace(t, smallConfig)
+	var save bytes.Buffer
+	if err := s.Save(&save); err != nil {
+		t.Fatal(err)
+	}
+	other := smallConfig
+	other.Metric = Chebyshev
+	var r engine.Registry
+	if err := Register(&r, other, smallGen); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Resume(&r, fstest.MapFS{"t.toml": {Data: []byte(terrainData)}}, &save); err == nil || !strings.Contains(err.Error(), `"gridspace"`) {
+		t.Fatalf("resuming under another config gave %v", err)
+	}
+}
+
 func TestTwoEnginesIndependent(t *testing.T) {
 	solo := func(seed uint64) [2]uint64 {
 		s := loadWalk(t, walkRegistry(t), seed)
@@ -384,7 +400,9 @@ func TestTwoEnginesIndependent(t *testing.T) {
 	want1, want2 := solo(1), solo(2)
 	r := walkRegistry(t)
 	a, b := loadWalk(t, r, 1), loadWalk(t, r, 2)
-	if a.Space.Instance() == b.Space.Instance() {
+	spaceA, _ := From(a.Modules)
+	spaceB, _ := From(b.Modules)
+	if spaceA == spaceB {
 		t.Fatal("two engines share one space instance")
 	}
 	for range 300 {
@@ -403,7 +421,7 @@ func TestWalkNoAllocPerTick(t *testing.T) {
 	s := loadWalk(t, walkRegistry(t), 1)
 	step(t, s, 100)
 	var err error
-	if allocs := testing.AllocsPerRun(200, func() { err = s.Step(core.Input{}) }); err != nil || allocs != 0 {
+	if allocs := testing.AllocsPerRun(200, func() { err = s.Step() }); err != nil || allocs != 0 {
 		t.Fatalf("%v allocations per tick in steady state (err %v), want 0", allocs, err)
 	}
 }

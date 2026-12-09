@@ -32,17 +32,18 @@ func (t *Templates) checkKey(f *content.File, k toml.Key) error {
 
 // check rejects a template with more own resources than an entity can have.
 func (t *Templates) check(f *content.File, k toml.Key, def any) error {
+	limit := t.dependencies.WorldController.OwnLimit()
 	own, over := 0, -1
 	resourceOf := t.dependencies.World.ResourceOf.Index() + 1
 	for i, ch := range def.(*TemplateDefinition).children {
 		if ch.relation == resourceOf {
-			if own++; own == 65 {
+			if own++; own == limit+1 {
 				over = i
 			}
 		}
 	}
-	if own > 64 {
-		return childError(f, k, over, "template %q: %d children relate with resource_of, but an entity has at most 64 own resources", k[1], own)
+	if own > limit {
+		return childError(f, k, over, "template %q: %d children relate with resource_of, but an entity has at most %d own resources", k[1], own, limit)
 	}
 	return nil
 }
@@ -83,13 +84,6 @@ func (t *Templates) decode(l *content.Loader, f *content.File, p toml.Primitive,
 			return err
 		}
 		def.policy = uint16(res.ID)
-	}
-	if v, ok := raw["place"]; ok {
-		place := true
-		if err := md.PrimitiveDecode(v, &place); err != nil {
-			return err
-		}
-		def.unplaced = !place
 	}
 	if v, ok := raw["every_tick"]; ok {
 		if err := md.PrimitiveDecode(v, &def.everyTick); err != nil {

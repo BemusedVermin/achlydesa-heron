@@ -3,10 +3,16 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 default: check
 
 # Build, vet and test every module in the workspace.
-check: check-engine check-std check-render check-examples
+check: check-engine check-physics check-std check-render check-examples
 
 [working-directory('engine')]
 check-engine:
+    go build ./...
+    go vet ./...
+    go test -count=1 ./...
+
+[working-directory('physics')]
+check-physics:
     go build ./...
     go vet ./...
     go test -count=1 ./...
@@ -23,8 +29,24 @@ check-render:
     go vet ./...
     go test -count=1 ./...
 
+# The headless example.
+[working-directory('examples/combat')]
+check-combat:
+    go build ./...
+    go vet ./...
+    go test -count=1 ./...
+
+# The examples that open a window.
+check-examples: check-combat check-duel check-wander
+
+[working-directory('examples/duel')]
+check-duel:
+    go build ./...
+    go vet ./...
+    go test -count=1 ./...
+
 [working-directory('examples/wander')]
-check-examples:
+check-wander:
     go build ./...
     go vet ./...
     go test -count=1 ./...
@@ -34,6 +56,11 @@ check-examples:
 bench:
     go test -run '^$' -bench . -benchmem ./bench
 
+# Run the physics scale benchmark, 5000 and 50000 colliders (report-only).
+[working-directory('physics')]
+bench-physics:
+    go test -run '^$' -bench Scale -benchtime 200x .
+
 # List files that gofmt would change, across all modules.
 fmt:
-    gofmt -l engine std render examples
+    gofmt -l engine physics std render examples

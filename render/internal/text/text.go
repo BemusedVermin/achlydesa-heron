@@ -23,8 +23,8 @@ func appendMicros(b []byte, d time.Duration) []byte {
 // unmeasured replaces system timings when every one reads zero: the engine's clock is coarser than the systems, or it does not time them.
 const unmeasured = "<res"
 
-// AppendOverlay appends the overlay's timing text; when every system timing is zero it shows unmeasured instead of a misleading 0.0us.
-func AppendOverlay(b []byte, tick uint64, sum stats.Summary, c engine.Counters, timings []engine.Timing) []byte {
+// AppendOverlay appends the overlay's timing text and the modules' counts; when every system timing is zero it shows unmeasured instead of a misleading 0.0us.
+func AppendOverlay(b []byte, tick uint64, sum stats.Summary, c engine.Counters, modules []engine.ModuleCount, timings []engine.Timing) []byte {
 	b = append(b, "tick "...)
 	b = strconv.AppendUint(b, tick, 10)
 	b = append(b, "  step p50 "...)
@@ -41,8 +41,14 @@ func AppendOverlay(b []byte, tick uint64, sum stats.Summary, c engine.Counters, 
 	b = strconv.AppendInt(b, int64(c.ActionsEnded), 10)
 	b = append(b, "  wheel "...)
 	b = strconv.AppendInt(b, int64(c.WheelSize), 10)
-	b = append(b, "  space queries "...)
-	b = strconv.AppendInt(b, int64(c.SpaceQueries), 10)
+	for _, m := range modules {
+		b = append(b, "  "...)
+		b = append(b, m.Module...)
+		b = append(b, ' ')
+		b = append(b, m.Name...)
+		b = append(b, ' ')
+		b = strconv.AppendInt(b, int64(m.Count), 10)
+	}
 	b = append(b, '\n')
 	width, measured := 0, false
 	for _, t := range timings {

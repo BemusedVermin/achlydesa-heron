@@ -6,6 +6,7 @@ import (
 
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/privilege"
+	"github.com/BemusedVermin/achlydesa-heron/engine/internal/snapshot"
 )
 
 // Controller is the privileged side of a World: what the engine and its subsystems use to build entities, write core tables and run commits. New returns it next to the World and only the engine's wiring passes it on, so game code, which holds the World alone, cannot reach any of it.
@@ -19,6 +20,12 @@ func (c *Controller) OnDespawn(d Despawner) { c.w.onDespawn(d) }
 
 // OnRelease adds a subsystem to tell before a resource is released.
 func (c *Controller) OnRelease(r Releaser) { c.w.onRelease(r) }
+
+// LimitOwn sets the most own resources an entity may have, from 1 to 64, before anything relates.
+func (c *Controller) LimitOwn(n int) { c.w.ownLimit = n }
+
+// OwnLimit returns the most own resources an entity may have.
+func (c *Controller) OwnLimit() int { return c.w.ownLimit }
 
 // Spawn returns a new live entity with no components, from the reserve made at the last commit when it has one.
 func (c *Controller) Spawn() (core.Entity, error) { return c.w.spawn() }
@@ -59,25 +66,38 @@ func (c *Controller) OwnedBy(owner core.Entity) []ecs.Entity { return c.w.ownedB
 // Target returns what e links to through the relation at table index i, or the zero entity.
 func (c *Controller) Target(table uint16, e core.Entity) core.Entity { return c.w.target(table, e) }
 
+// Wrap returns the entity for an ECS entity of this world.
+func (c *Controller) Wrap(e ecs.Entity) core.Entity { return c.w.wrap(e) }
+
+// Codec returns the codec that encodes this world's values and gives decoded entities its identity.
+func (c *Controller) Codec() snapshot.Codec { return c.w.codec }
+
 // Pool returns the section of the entity pool.
 func (c *Controller) Pool() *Pool { return &Pool{c.w} }
 
 // Tables returns the section of the component and relation tables.
 func (c *Controller) Tables() *Tables { return &Tables{c.w} }
 
-// Put writes the component of a core table to e at once; any other table returns an error.
+// Put writes the component of a core table to e at once; any other table, and a handle that is not from the world's registry, returns an error.
 func Put[T any](c *Controller, t Table[T], e core.Entity, v T) error {
 	if c == nil || !t.core {
 		return errCoreTable
 	}
-	c.w.tables[t.id].(*store[T]).put(e.Raw(privilege.Token{}), &v)
+	st := t.of(c.w)
+	if st == nil {
+		return errForeign
+	}
+	st.put(e.Raw(privilege.Token{}), &v)
 	return nil
 }
 
-// Delete removes the component of a core table from e at once; any other table returns an error.
+// Delete removes the component of a core table from e at once; any other table, and a handle that is not from the world's registry, returns an error.
 func Delete[T any](c *Controller, t Table[T], e core.Entity) error {
 	if c == nil || !t.core {
 		return errCoreTable
+	}
+	if !c.w.has(t.owner, t.id) {
+		return errForeign
 	}
 	c.w.tables[t.id].remove(e.Raw(privilege.Token{}))
 	return nil

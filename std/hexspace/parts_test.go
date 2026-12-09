@@ -15,6 +15,7 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
+	"github.com/BemusedVermin/achlydesa-heron/physics/geometry"
 	"github.com/BemusedVermin/achlydesa-heron/std/shapes"
 )
 
@@ -52,12 +53,14 @@ template = "tail"
 relate   = "resource_of"
 
 [template.arm]
-hitbox = { x = 0.5, y = 0.2, radius = 0.1 }
+body_part = {}
+hitbox    = { x = 0.5, y = 0.2, radius = 0.1 }
 
 [template.tail]
+body_part = {}
 `
 
-// TestPartsFollowWithOffset checks that a bodiless part with a hitbox sits at its owner plus its offset turned by the owner's Facing, re-turned when the facing changes, and that one without a hitbox sits on its owner.
+// TestPartsFollowWithOffset checks that a bodiless part with a hitbox sits at its owner plus its offset turned by the owner's Facing, re-turned when the facing changes, that one without a hitbox sits on its owner, and that a resource without the BodyPart marker is not listed.
 func TestPartsFollowWithOffset(t *testing.T) {
 	var r engine.Registry
 	if _, err := Register(&r, testConfig, func(*content.Definitions, int32, int32, int32, []core.Reference[Terrain]) {}); err != nil {
@@ -67,15 +70,15 @@ func TestPartsFollowWithOffset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp, _ := From(s.Space)
+	sp, _ := From(s.Modules)
 	walker, _ := content.Lookup[templates.TemplateDefinition](s.Content, "walker")
-	w, err := s.Templates.Spawn(walker, core.Point{X: 1, Y: 2})
+	w, err := spawnPlaced(s, sp, walker, geometry.Point{X: 1, Y: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	step := func() {
 		t.Helper()
-		if err := s.Step(core.Input{}); err != nil {
+		if err := s.Step(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -89,20 +92,20 @@ func TestPartsFollowWithOffset(t *testing.T) {
 		}
 	}
 	step()
-	at := func(e core.Entity) core.Point { p, _ := sp.At(e); return p }
-	if got, want := at(arm), (core.Point{X: 1.5, Y: 2.2}); got != want {
+	at := func(e core.Entity) geometry.Point { p, _ := sp.At(e); return p }
+	if got, want := at(arm), (geometry.Point{X: 1.5, Y: 2.2}); got != want {
 		t.Fatalf("arm facing +X at %+v, want %+v", got, want)
 	}
 	if at(tail) != at(w) {
 		t.Fatalf("tail at %+v, want on its owner at %+v", at(tail), at(w))
 	}
-	*sp.Facing.Get(s.World, w) = shapes.Facing{Cos: 0, Sin: 1}
+	*sp.Facing.Get(s.World, w) = geometry.Facing{Cos: 0, Sin: 1}
 	step()
-	if got, want := at(arm), (core.Point{X: 0.8, Y: 2.5}); got != want {
+	if got, want := at(arm), (geometry.Point{X: 0.8, Y: 2.5}); got != want {
 		t.Fatalf("arm facing +Y at %+v, want %+v", got, want)
 	}
 	parts, f := sp.Parts(w, nil)
-	if f != (shapes.Facing{Cos: 0, Sin: 1}) || len(parts) != 2 || parts[0].Entity != w || parts[1] != (shapes.Part{Entity: arm, X: 0.5, Y: 0.2, Radius: 0.1}) {
+	if f != (geometry.Facing{Cos: 0, Sin: 1}) || len(parts) != 2 || parts[0].Entity != w || parts[1] != (shapes.Part{Entity: arm, X: 0.5, Y: 0.2, Radius: 0.1}) {
 		t.Fatalf("Parts = %+v, %+v", parts, f)
 	}
 	if parts, _ := sp.Parts(arm, nil); len(parts) != 0 {
@@ -111,17 +114,24 @@ func TestPartsFollowWithOffset(t *testing.T) {
 	if got, want := sp.Extent(), (shapes.Part{X: 0.5, Y: 0.2, Radius: 0.1}).Extent(); got != want {
 		t.Fatalf("Extent = %v, want %v", got, want)
 	}
+	if err := sp.BodyPart.Remove(s.World, arm); err != nil {
+		t.Fatal(err)
+	}
+	step()
+	if parts, _ := sp.Parts(w, nil); len(parts) != 1 {
+		t.Fatalf("Parts lists a resource without the BodyPart marker: %+v", parts)
+	}
 }
 
 // TestNearOrder checks that Near lists entities in index order whether it scans grid cells (a small radius) or the whole index (a large one).
 func TestNearOrder(t *testing.T) {
 	w := newWander(t, 8)
 	w.step(t, 120)
-	all := w.sp.Near(core.Point{}, 1e6, nil)
+	all := w.sp.Near(geometry.Point{}, 1e6, nil)
 	rng := rand.New(rand.NewPCG(8, 8))
 	var got, want []core.Entity
 	for range 200 {
-		p := core.Point{X: rng.Float32()*80 - 40, Y: rng.Float32()*80 - 40}
+		p := geometry.Point{X: rng.Float32()*80 - 40, Y: rng.Float32()*80 - 40}
 		radius := rng.Float32() * 6
 		got = w.sp.Near(p, radius, got[:0])
 		want = want[:0]
@@ -143,11 +153,12 @@ const brawlData = `
 solid = true
 
 [template.brawler]
-policy = "brawl"
-body   = { radius = 0.3 }
-steer  = { speed = 1.4 }
-facing = {}
-hitbox = { radius = 0.3 }
+policy  = "brawl"
+body    = { radius = 0.3 }
+heading = {}
+speed   = 1.4
+facing  = {}
+hitbox  = { radius = 0.3 }
 
 [[template.brawler.child]]
 template = "arm"
@@ -162,11 +173,13 @@ template = "shield"
 relate   = "resource_of"
 
 [template.solid_brawler]
-policy = "brawl"
-body   = { radius = 0.3, solid = true }
-steer  = { speed = 1.4 }
-facing = {}
-hitbox = { radius = 0.3 }
+policy  = "brawl"
+body    = { radius = 0.3 }
+solid   = {}
+heading = {}
+speed   = 1.4
+facing  = {}
+hitbox  = { radius = 0.3 }
 
 [[template.solid_brawler.child]]
 template = "arm"
@@ -181,13 +194,16 @@ template = "shield"
 relate   = "resource_of"
 
 [template.arm]
-hitbox = { x = 0.1, y = 0.3, radius = 0.1 }
+body_part = {}
+hitbox    = { x = 0.1, y = 0.3, radius = 0.1 }
 
 [template.blade]
-hitbox = { x = 0.45, y = -0.2, half_x = 0.25, half_y = 0.04 }
+body_part = {}
+hitbox    = { x = 0.45, y = -0.2, half_x = 0.25, half_y = 0.04 }
 
 [template.shield]
-hitbox = { x = 0.3, y = 0.3, half_x = 0.05, half_y = 0.2 }
+body_part = {}
+hitbox    = { x = 0.3, y = 0.3, half_x = 0.05, half_y = 0.2 }
 `
 
 // brawl is the wander scene with parts: each brawler faces where it steers and every tick swings a 90-degree, 1.2 m arc along its facing.
@@ -211,22 +227,18 @@ func (b *brawl) register(tb testing.TB) *engine.Registry {
 	if b.h, err = Register(r, testConfig, wanderGenerate); err != nil {
 		tb.Fatal(err)
 	}
-	err = rules.Policy(r.Rules(), "brawl", func(c *rules.Context, buf []actions.Intent) []actions.Intent {
-		st := b.h.Steer.Get(c.World, c.Agent)
-		if st != nil && ((st.X == 0 && st.Y == 0) || c.Rand.IntN(120) == 0) {
-			a := c.Rand.Float64() * 2 * math.Pi
-			st.X, st.Y = float32(math.Cos(a)), float32(math.Sin(a))
-		}
+	err = rules.Policy(r.Rules(), "brawl", func(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
+		heading, ok := wanderHeading(c, b.h)
+		sp, found := From(c.Modules)
 		f := b.h.Facing.Get(c.World, c.Agent)
-		sp, ok := From(c.Space)
-		if st == nil || f == nil || !ok {
-			return buf
+		if !ok || f == nil || !found {
+			return buf, nil
 		}
-		*f, _ = shapes.FacingTo(st.X, st.Y)
+		*f, _ = geometry.FacingTo(heading.X, heading.Y)
 		at, _ := sp.At(c.Agent)
-		sec, err := shapes.NewSector(at, f.Cos, f.Sin, 1.2, 90)
+		sec, err := geometry.NewSector(geometry.Point(at), f.Cos, f.Sin, 1.2, 90)
 		if err != nil {
-			return buf
+			return buf, err
 		}
 		b.hits = b.q.SectorParts(sp, sp, &sec, c.Agent, b.hits[:0])
 		b.count += len(b.hits)
@@ -235,7 +247,7 @@ func (b *brawl) register(tb testing.TB) *engine.Registry {
 				b.sum = hashString(hashString(b.sum, h.Entity.String()), h.Part.String())
 			}
 		}
-		return buf
+		return buf, nil
 	})
 	if err != nil {
 		tb.Fatal(err)
@@ -255,7 +267,7 @@ func newBrawlWith(tb testing.TB, seed uint64, solid bool) *brawl {
 	if b.s, err = engine.Load(r, brawlFS(), seed); err != nil {
 		tb.Fatal(err)
 	}
-	b.sp, _ = From(b.s.Space)
+	b.sp, _ = From(b.s.Modules)
 	tmpl, _ := content.Lookup[templates.TemplateDefinition](b.s.Content, "brawler")
 	solidTmpl, _ := content.Lookup[templates.TemplateDefinition](b.s.Content, "solid_brawler")
 	setup := rand.New(rand.NewPCG(seed, 1))
@@ -269,7 +281,7 @@ func newBrawlWith(tb testing.TB, seed uint64, solid bool) *brawl {
 		if solid && len(b.bodies)%solidEvery == 0 {
 			t = solidTmpl
 		}
-		e, err := b.s.Templates.Spawn(t, core.Point{X: x, Y: y})
+		e, err := spawnPlaced(b.s, b.sp, t, geometry.Point{X: x, Y: y})
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -281,7 +293,7 @@ func newBrawlWith(tb testing.TB, seed uint64, solid bool) *brawl {
 func (b *brawl) step(tb testing.TB, n int) {
 	tb.Helper()
 	for range n {
-		if err := b.s.Step(core.Input{}); err != nil {
+		if err := b.s.Step(); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -289,8 +301,7 @@ func (b *brawl) step(tb testing.TB, n int) {
 
 func (b *brawl) hashes(tb testing.TB) [2]uint64 {
 	tb.Helper()
-	sh, _ := b.s.Space.Hash()
-	return [2]uint64{b.s.Hash(), sh}
+	return [2]uint64{b.s.Hash(), b.sp.Hash()}
 }
 
 // TestBrawlSaveResume despawns some arms (reordering owners' resource lists), saves, and checks a resumed run matches the uninterrupted one in state, space and every hit in order.
@@ -320,11 +331,15 @@ func testBrawlSaveResume(t *testing.T, solid bool) {
 		t.Fatal(err)
 	}
 	saved := b.hashes(t)
-	order := func(sp *Space) (out []core.Entity) {
+	order := func(sp *Space) (out []string) {
 		for _, e := range b.bodies {
-			parts, _ = sp.Parts(e, parts[:0])
+			var carried core.Entity // the body as sp's engine's own, carried through its JSON encoding
+			if data, err := e.MarshalJSON(); err != nil || carried.UnmarshalJSON(data) != nil {
+				t.Fatal("cannot encode a body")
+			}
+			parts, _ = sp.Parts(sp.world.Adopt(carried), parts[:0])
 			for _, p := range parts {
-				out = append(out, p.Entity)
+				out = append(out, p.Entity.String())
 			}
 		}
 		return out
@@ -339,7 +354,7 @@ func testBrawlSaveResume(t *testing.T, solid bool) {
 	if v.s, err = engine.Resume(r, brawlFS(), &save); err != nil {
 		t.Fatal(err)
 	}
-	v.sp, _ = From(v.s.Space)
+	v.sp, _ = From(v.s.Modules)
 	if got := v.hashes(t); got != saved {
 		t.Fatalf("resumed hashes %x, saved %x", got, saved)
 	}
@@ -363,7 +378,7 @@ func TestBrawlNoAllocPerTick(t *testing.T) {
 		b := newBrawlWith(t, 1, solid)
 		b.step(t, wanderWarmup)
 		var err error
-		allocs := testing.AllocsPerRun(200, func() { err = b.s.Step(core.Input{}) })
+		allocs := testing.AllocsPerRun(200, func() { err = b.s.Step() })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -394,7 +409,7 @@ func benchBrawl(b *testing.B, solid bool) {
 			b.StopTimer()
 		}
 		t0 := benchNow()
-		if err := w.s.Step(core.Input{}); err != nil {
+		if err := w.s.Step(); err != nil {
 			b.Fatal(err)
 		}
 		durs[i] = time.Duration(benchNow() - t0)

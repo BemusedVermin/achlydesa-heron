@@ -14,7 +14,7 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/loading"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/privilege"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/probe"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
+	"github.com/BemusedVermin/achlydesa-heron/engine/module"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
@@ -25,7 +25,7 @@ type Environment struct {
 	Content   *content.Definitions
 	Events    *events.Bus
 	Modes     *world.Modes
-	Space     *space.Host
+	Modules   *module.Host // the attached modules, which game code reaches through each module's own package
 	Actions   *actions.Actions
 	Triggers  *actions.TriggerIndex
 	Templates *templates.Templates
@@ -38,7 +38,6 @@ type Context struct {
 	*Environment
 	Agent  core.Entity
 	Intent actions.Intent
-	Input  core.Input // the input of the tick being stepped; set only for policies
 	Phase  uint8
 	Rand   *rand.Rand
 	calls  *Calls
@@ -75,9 +74,44 @@ type Calls struct {
 	random      []*rand.Rand
 	callContext Context
 	marks       []core.Entity
-	input       core.Input
 	systems     []RunnableSystem
+	failure     *RuleError // the first error a registered function returned; no function runs after it
 }
+
+// RuleError is the first error a registered function returned, with where it stopped the tick.
+type RuleError struct {
+	Tick   uint64
+	System string // the system running, or whose commit was running, when the function failed
+	Rule   string // the function, such as `effect "heal"`; empty when the system itself failed
+	Err    error
+}
+
+func (e *RuleError) Error() string {
+	if e.Rule == "" {
+		return fmt.Sprintf("engine: tick %d, system %q: %v", e.Tick, e.System, e.Err)
+	}
+	return fmt.Sprintf("engine: tick %d, system %q, %s: %v", e.Tick, e.System, e.Rule, e.Err)
+}
+
+func (e *RuleError) Unwrap() error { return e.Err }
+
+// fail records the first error of the tick, which halts every later function.
+func (c *Calls) fail(rule string, err error) {
+	if c.failure == nil {
+		c.failure = &RuleError{Rule: rule, Err: err}
+	}
+}
+
+func (c *Calls) failFunction(function uint32, err error) {
+	f := &c.schema.functions[function]
+	c.fail(fmt.Sprintf("%s %q", f.kind, f.name), err)
+}
+
+// Failure returns the first error a registered function returned, or nil.
+func (c *Calls) Failure() *RuleError { return c.failure }
+
+// Halted reports whether a registered function has failed, after which the tick goes no further (actions.Host).
+func (c *Calls) Halted() bool { return c.failure != nil }
 
 // New returns the calls of an engine: it derives the random streams in order (core, each function, each reaction, each system), attaches the reactions, teaches the content how to resolve functions, and takes builtins, the decide, begin and advance systems, to interleave the registered systems with.
 func New(schema *Schema, environment *Environment, bus *events.Controller, streams *determinism.Streams, builtins [3]func()) (*Calls, error) {
@@ -104,10 +138,15 @@ func New(schema *Schema, environment *Environment, bus *events.Controller, strea
 				continue
 			}
 			random, fn := streams.Derive("system:"+sys.name), sys.run
-			c.systems = append(c.systems, RunnableSystem{Name: sys.name, Modes: sys.modes, Run: func() { fn(environment, random) }, Slot: environment.Probe.AddSystem(privilege.Token{}, sys.name)})
+			run := func() {
+				if err := fn(environment, random); err != nil {
+					c.fail("", err)
+				}
+			}
+			c.systems = append(c.systems, RunnableSystem{Name: sys.name, Modes: sys.modes, Run: run, Slot: environment.Probe.AddSystem(privilege.Token{}, sys.name)})
 		}
 	}
-	bus.BeforeHandler(c.clearMarks)
+	bus.BeforeHandler(c.beforeHandler)
 	environment.Actions.SetHost(privilege.Token{}, c)
 	for namespace, kind := range map[string]functionKind{loading.NamespaceCheck: kindCheck, loading.NamespaceClaim: kindClaim, loading.NamespaceEffect: kindEffect} {
 		err := environment.Content.Namespace(privilege.Token{}, namespace, func(_ reflect.Type, v any) (loading.Resolved, error) { return c.resolveFunction(kind, v) })
@@ -126,13 +165,14 @@ func New(schema *Schema, environment *Environment, bus *events.Controller, strea
 	return c, err
 }
 
-func (c *Calls) clearMarks() { c.marks = c.marks[:0] }
+// beforeHandler clears the handler marks and reports whether delivery goes on.
+func (c *Calls) beforeHandler() bool {
+	c.marks = c.marks[:0]
+	return c.failure == nil
+}
 
 // Systems returns every system in the order it runs each tick.
 func (c *Calls) Systems() []RunnableSystem { return c.systems }
-
-// SetInput sets the input of the tick being stepped, which policies read.
-func (c *Calls) SetInput(in core.Input) { c.input = in }
 
 func (c *Calls) resolveFunction(want functionKind, v any) (loading.Resolved, error) {
 	var name string
@@ -166,40 +206,67 @@ func (c *Calls) newContext(agent core.Entity, in *actions.Intent, function uint3
 
 // RunCheck runs a check (actions.Host).
 func (c *Calls) RunCheck(agent core.Entity, in *actions.Intent, ref core.CheckReference) bool {
+	if c.failure != nil {
+		return false
+	}
 	callContext := c.newContext(agent, in, ref.Function, 0)
 	t0 := c.environment.Probe.Now()
-	ok := c.schema.functions[ref.Function].check(callContext, ref.Parameters)
+	ok, err := c.schema.functions[ref.Function].check(callContext, ref.Parameters)
 	c.environment.Probe.FunctionSince(privilege.Token{}, int(ref.Function), t0)
+	if err != nil {
+		c.failFunction(ref.Function, err)
+		return false
+	}
 	return ok
 }
 
 // RunClaim runs a claim (actions.Host).
 func (c *Calls) RunClaim(agent core.Entity, in *actions.Intent, ref core.ClaimReference, claims *actions.Claims) {
+	if c.failure != nil {
+		return
+	}
 	callContext := c.newContext(agent, in, ref.Function, 0)
 	t0 := c.environment.Probe.Now()
-	c.schema.functions[ref.Function].claim(callContext, ref.Parameters, claims)
+	err := c.schema.functions[ref.Function].claim(callContext, ref.Parameters, claims)
 	c.environment.Probe.FunctionSince(privilege.Token{}, int(ref.Function), t0)
+	if err != nil {
+		c.failFunction(ref.Function, err)
+	}
 }
 
 // RunEffects runs effects (actions.Host).
 func (c *Calls) RunEffects(list []core.EffectReference, agent core.Entity, in *actions.Intent, phase uint8, action uint32) {
 	intent := *in
 	for _, ef := range list {
+		if c.failure != nil {
+			return
+		}
 		if ef.Function == 0 {
 			continue
 		}
 		callContext := c.newContext(agent, &intent, ef.Function, action)
 		callContext.Phase = phase
 		t0 := c.environment.Probe.Now()
-		c.schema.functions[ef.Function].effect(callContext, ef.Parameters)
+		err := c.schema.functions[ef.Function].effect(callContext, ef.Parameters)
 		c.environment.Probe.FunctionSince(privilege.Token{}, int(ef.Function), t0)
+		if err != nil {
+			c.failFunction(ef.Function, err)
+		}
 	}
 }
 
 // Schedule appends the agents due to decide, by the registered schedule or else the default rule (actions.Host).
 func (c *Calls) Schedule(buf []core.Entity) []core.Entity {
+	if c.failure != nil {
+		return buf
+	}
 	if c.schema.schedule != nil {
-		return c.schema.schedule(c.environment, buf)
+		due, err := c.schema.schedule(c.environment, buf)
+		if err != nil {
+			c.fail("schedule", err)
+			return buf
+		}
+		return due
 	}
 	return actions.DefaultSchedule(c.environment.Actions, buf)
 }
@@ -211,12 +278,18 @@ func (c *Calls) PolicyActive(policy uint16) bool {
 
 // RunPolicy appends an agent's intents (actions.Host).
 func (c *Calls) RunPolicy(agent core.Entity, policy uint16, buf []actions.Intent) []actions.Intent {
+	if c.failure != nil {
+		return buf
+	}
 	callContext := c.newContext(agent, &actions.Intent{Agent: agent}, uint32(policy), 0)
-	callContext.Input = c.input
 	t0 := c.environment.Probe.Now()
-	buf = c.schema.functions[policy].policy(callContext, buf)
+	out, err := c.schema.functions[policy].policy(callContext, buf)
 	c.environment.Probe.FunctionSince(privilege.Token{}, int(policy), t0)
-	return buf
+	if err != nil {
+		c.failFunction(uint32(policy), err)
+		return buf
+	}
+	return out
 }
 
 // EffectWhen says which of a phase's effect lists an effect is in.
@@ -229,7 +302,7 @@ const (
 	WhenEnd   EffectWhen = "end"
 )
 
-// EffectParameters is one effect of an action's phase with the parameters data gave it, for tools such as a telegraph.
+// EffectParameters is one effect of an action's phase with the parameters data gave it, for tools such as a preview of what an action will do.
 type EffectParameters struct {
 	Name       string // the effect's registered name
 	When       EffectWhen

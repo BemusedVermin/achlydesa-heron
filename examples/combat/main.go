@@ -13,7 +13,7 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine"
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
+	"github.com/BemusedVermin/achlydesa-heron/engine/module"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 )
 
@@ -29,7 +29,7 @@ func main() {
 // setup loads the data and spawns the two walkers.
 func setup() (sim *engine.Engine, a, b core.Entity, err error) {
 	var r engine.Registry
-	if err := errors.Join(space.Use(r.Space(), func() core.Space { return &flatSpace{} }), register(&r)); err != nil {
+	if err := errors.Join(module.Register(r.Modules(), "flat", func() *flatSpace { return &flatSpace{} }), register(&r)); err != nil {
 		return nil, a, b, err
 	}
 	data, err := fs.Sub(files, "data")
@@ -43,11 +43,16 @@ func setup() (sim *engine.Engine, a, b core.Entity, err error) {
 	if !ok {
 		return nil, a, b, errors.New("no walker template")
 	}
-	if a, err = sim.Templates.Spawn(walker, core.Point{X: 0}); err != nil {
+	flat := flatOf(&sim.Environment)
+	if a, err = sim.Templates.Spawn(walker); err != nil {
 		return nil, a, b, err
 	}
-	b, err = sim.Templates.Spawn(walker, core.Point{X: 1})
-	return sim, a, b, err
+	flat.Place(a, point{X: 0})
+	if b, err = sim.Templates.Spawn(walker); err != nil {
+		return nil, a, b, err
+	}
+	flat.Place(b, point{X: 1})
+	return sim, a, b, nil
 }
 
 func run(out io.Writer) error {
@@ -60,7 +65,7 @@ func run(out io.Writer) error {
 	var hitBuf []Hit
 	var fallBuf []Fell
 	for sim.Tick() < 60*60 {
-		if err := sim.Step(core.Input{}); err != nil {
+		if err := sim.Step(); err != nil {
 			return err
 		}
 

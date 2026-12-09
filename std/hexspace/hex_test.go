@@ -10,9 +10,11 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
+	"github.com/BemusedVermin/achlydesa-heron/physics"
+	"github.com/BemusedVermin/achlydesa-heron/physics/geometry"
 )
 
-var testConfig = Config{CellSize: 1.5, LayerSpacing: 1.5, ChunkSize: 32, Orientation: PointyTop, TicksPerSecond: 60}
+var testConfig = Config{CellSize: 1.5, LayerSpacing: 1.5, ChunkSize: 32, Orientation: PointyTop, TicksPerSecond: 60, Physics: physics.DefaultConfig()}
 
 var tg = newGeom(testConfig)
 
@@ -26,6 +28,8 @@ func TestConfigValidate(t *testing.T) {
 		func(c *Config) { c.ChunkSize = MaxChunkSize + 1 },
 		func(c *Config) { c.Orientation = 0 },
 		func(c *Config) { c.TicksPerSecond = float32(math.NaN()) },
+		func(c *Config) { c.Physics = physics.Config{} },
+		func(c *Config) { c.Physics.SlideIterations = physics.MaxSlideIterations + 1 },
 	} {
 		c := testConfig
 		bad(&c)
@@ -36,7 +40,7 @@ func TestConfigValidate(t *testing.T) {
 	if _, err := Register(&engine.Registry{}, testConfig, nil); err == nil {
 		t.Fatal("Register accepted a nil generator")
 	}
-	if _, err := Cell(MaxCoordinate+1, 0, 0); err == nil {
+	if _, err := MakeCell(MaxCoordinate+1, 0, 0); err == nil {
 		t.Fatal("Cell accepted q beyond MaxCoordinate")
 	}
 }
@@ -73,21 +77,6 @@ func TestNeighbourCentresAreOneCellApart(t *testing.T) {
 	}
 }
 
-func TestHexSDF(t *testing.T) {
-	cases := []struct{ dx, dy, want float64 }{
-		{0, 0, -tg.apothem},
-		{tg.apothem + 0.1, 0, 0.1},
-		{-tg.apothem, 0, 0},
-		{0, tg.circum + 0.2, 0.2},
-		{0, -tg.circum, 0},
-	}
-	for _, c := range cases {
-		if got := tg.sdf(c.dx, c.dy); math.Abs(got-c.want) > 1e-6 {
-			t.Errorf("hexSDF(%v, %v) = %v, want %v", c.dx, c.dy, got, c.want)
-		}
-	}
-}
-
 func TestPackUnpack(t *testing.T) {
 	for _, c := range [][3]int32{{0, 0, 0}, {-1, -1, -1}, {8388607, -8388608, 32767}, {-5, 7, -32768}} {
 		q, r, l := unpack(pack(c[0], c[1], c[2]))
@@ -109,9 +98,14 @@ connects_layers = true
 
 func terrainSpace(t *testing.T, extra string) (*Space, *engine.Engine, error) {
 	t.Helper()
+	return terrainSpaceWith(t, testConfig, extra)
+}
+
+func terrainSpaceWith(t *testing.T, config Config, extra string) (*Space, *engine.Engine, error) {
+	t.Helper()
 	var r engine.Registry
-	n := testConfig.ChunkSize
-	_, err := Register(&r, testConfig, func(defs *content.Definitions, layer, cq, cr int32, cells []core.Reference[Terrain]) {
+	n := config.ChunkSize
+	_, err := Register(&r, config, func(defs *content.Definitions, layer, cq, cr int32, cells []core.Reference[Terrain]) {
 		var refs struct{ floor, rock, shaft core.Reference[Terrain] }
 		refs.floor, _ = content.Lookup[Terrain](defs, "floor")
 		refs.rock, _ = content.Lookup[Terrain](defs, "rock")
@@ -137,7 +131,7 @@ func terrainSpace(t *testing.T, extra string) (*Space, *engine.Engine, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	sp, ok := From(s.Space)
+	sp, ok := From(s.Modules)
 	if !ok {
 		t.Fatal("the engine's space is not a hexspace")
 	}
@@ -175,17 +169,17 @@ func TestNeighborsAndVisible(t *testing.T) {
 	}
 	ax, ay := tg.center(0, 0)
 	bx, by := tg.center(4, 0)
-	if sp.Visible(core.Point{X: ax, Y: ay}, core.Point{X: bx, Y: by}) {
+	if sp.Visible(geometry.Point{X: ax, Y: ay}, geometry.Point{X: bx, Y: by}) {
 		t.Fatal("saw through the wall at q = 2")
 	}
-	if !sp.Visible(core.Point{X: ax, Y: ay, Z: 1}, core.Point{X: bx, Y: by, Z: 1}) {
+	if !sp.Visible(geometry.Point{X: ax, Y: ay, Z: 1}, geometry.Point{X: bx, Y: by, Z: 1}) {
 		t.Fatal("layer 1 has no wall, but sight was blocked")
 	}
-	if sp.Visible(core.Point{X: ax, Y: ay}, core.Point{X: ax, Y: ay, Z: 1}) {
+	if sp.Visible(geometry.Point{X: ax, Y: ay}, geometry.Point{X: ax, Y: ay, Z: 1}) {
 		t.Fatal("saw between layers")
 	}
 	wx, wy := tg.center(2, 0)
-	if !sp.Visible(core.Point{X: ax, Y: ay}, core.Point{X: wx, Y: wy}) {
+	if !sp.Visible(geometry.Point{X: ax, Y: ay}, geometry.Point{X: wx, Y: wy}) {
 		t.Fatal("the wall itself should be visible")
 	}
 }
@@ -208,8 +202,47 @@ func TestBlocked(t *testing.T) {
 	}
 }
 
+// TestSlideAlongTerrain steers a body into the wall at q = 2 at a slant: with SlideOnStatic it slides along the wall, clear of it, and without it stops at the wall.
+func TestSlideAlongTerrain(t *testing.T) {
+	const mover = `
+[template.mover]
+body    = { radius = 0.3 }
+heading = { x = 1.0, y = 0.3 }
+speed   = 3.0
+`
+	for _, slide := range []bool{true, false} {
+		config := testConfig
+		config.Physics.SlideOnStatic = slide
+		sp, s, err := terrainSpaceWith(t, config, mover)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl, _ := content.Lookup[templates.TemplateDefinition](s.Content, "mover")
+		x, y := tg.center(0, 0)
+		e, err := spawnPlaced(s, sp, tmpl, geometry.Point{X: x, Y: y})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 120 {
+			if err := s.Step(); err != nil {
+				t.Fatal(err)
+			}
+			if p, _ := sp.At(e); sp.blocked(p.X, p.Y, 0, 0.3-1e-4) {
+				t.Fatalf("slide %v: the body overlaps the wall at %+v", slide, p)
+			}
+		}
+		p, _ := sp.At(e)
+		if slide && p.Y < 1.5 {
+			t.Fatalf("sliding: the body is at %+v, want it slid along the wall", p)
+		}
+		if !slide && p.Y > 1 {
+			t.Fatalf("no sliding on terrain: the body is at %+v, want it stopped at the wall", p)
+		}
+	}
+}
+
 func TestBodyDecoding(t *testing.T) {
-	tmpl := "[template.a]\nbody = { radius = 0.4 }\n[template.b]\nbody = { radius = 1, solid = true }\n"
+	tmpl := "[template.a]\nbody = { radius = 0.4 }\n[template.b]\nbody = { radius = 1 }\nsolid = {}\n"
 	if _, _, err := terrainSpace(t, tmpl); err != nil {
 		t.Fatal(err)
 	}
@@ -228,8 +261,9 @@ func TestBodyDecoding(t *testing.T) {
 
 const partsData = `
 [template.walker]
-body  = { radius = 0.3 }
-steer = { x = 1.0, speed = 6.0 }
+body    = { radius = 0.3 }
+heading = { x = 1.0 }
+speed   = 6.0
 
 [[template.walker.child]]
 template = "arm"
@@ -240,13 +274,15 @@ template = "drone"
 relate   = "resource_of"
 
 [template.arm]
+body_part = {}
 
 [template.drone]
-body  = { radius = 0.1 }
-steer = { y = 1.0, speed = 6.0 }
+body    = { radius = 0.1 }
+heading = { y = 1.0 }
+speed   = 6.0
 `
 
-// TestPlaceAndParts checks that Place applies at the spawning commit, that a bodiless arm follows its owner and that a part with a Body moves on its own.
+// TestPlaceAndParts checks that Place applies at the spawning commit, that a bodiless arm takes and follows its owner's position and that a child with a Body, which the game places, moves on its own.
 func TestPlaceAndParts(t *testing.T) {
 	var r engine.Registry
 	if _, err := Register(&r, testConfig, func(*content.Definitions, int32, int32, int32, []core.Reference[Terrain]) {}); err != nil {
@@ -256,14 +292,14 @@ func TestPlaceAndParts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp, _ := From(s.Space)
+	sp, _ := From(s.Modules)
 	walker, _ := content.Lookup[templates.TemplateDefinition](s.Content, "walker")
-	start := core.Point{X: 1, Y: 2, Z: 0.9}
-	w, err := s.Templates.Spawn(walker, start)
+	start := geometry.Point{X: 1, Y: 2, Z: 0.9}
+	w, err := spawnPlaced(s, sp, walker, start)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Step(core.Input{}); err != nil {
+	if err := s.Step(); err != nil {
 		t.Fatal(err)
 	}
 	if !sp.Position.Has(s.World, w) {
@@ -280,8 +316,9 @@ func TestPlaceAndParts(t *testing.T) {
 	if arm.IsZero() || drone.IsZero() {
 		t.Fatal("the walker lacks its arm or drone")
 	}
+	sp.Place(drone, start)
 	for range 10 {
-		if err := s.Step(core.Input{}); err != nil {
+		if err := s.Step(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -291,6 +328,39 @@ func TestPlaceAndParts(t *testing.T) {
 		t.Fatalf("walker at %+v (%v), arm at %+v (%v): want the arm on the moved walker, on layer 1", wp, ok1, ap, ok2)
 	}
 	if dp, _ := sp.At(drone); dp.X != start.X || dp.Y < start.Y+0.5 {
-		t.Fatalf("drone at %+v: a part with a Body should move on its own Steer, not follow the walker at %+v", dp, wp)
+		t.Fatalf("drone at %+v: a part with a Body should move on its own Heading, not follow the walker at %+v", dp, wp)
 	}
+}
+
+// TestTerrainCollidersMatchCells checks, for both orientations, that a point inside the physics' terrain colliders is exactly a point in a solid cell.
+func TestTerrainCollidersMatchCells(t *testing.T) {
+	for _, o := range []Orientation{PointyTop, FlatTop} {
+		config := testConfig
+		config.Orientation = o
+		sp, _, err := terrainSpaceWith(t, config, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rng := rand.New(rand.NewPCG(uint64(o), 2))
+		for range 5000 {
+			x, y := rng.Float32()*12-6, rng.Float32()*12-6
+			q, r := sp.g.cellOf(x, y)
+			cx, cy := sp.g.center(q, r)
+			if d := math.Hypot(float64(x-cx), float64(y-cy)); d > sp.g.apothem*0.99 {
+				continue // too near a cell boundary for cellOf's rounding to be the judge
+			}
+			if got, want := sp.blocked(x, y, 0, 0), sp.solid(q, r, 0); got != want {
+				t.Fatalf("orientation %d: point (%v, %v) in cell (%d, %d) blocked %v, solid %v", o, x, y, q, r, got, want)
+			}
+		}
+	}
+}
+
+// spawnPlaced spawns a template and places it at p, as a game does.
+func spawnPlaced(s *engine.Engine, sp *Space, tmpl core.Reference[templates.TemplateDefinition], p geometry.Point) (core.Entity, error) {
+	e, err := s.Templates.Spawn(tmpl)
+	if err == nil {
+		sp.Place(e, p)
+	}
+	return e, err
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"reflect"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/determinism"
 )
@@ -40,7 +41,8 @@ func (w *Writer) Put(name string, v any) error {
 
 // Reader holds a save's fields by name.
 type Reader struct {
-	raw map[string]json.RawMessage
+	raw   map[string]json.RawMessage
+	world uint32 // the identity Get gives the entities it decodes
 }
 
 // Read parses a save written by a Book.
@@ -63,6 +65,7 @@ func (r *Reader) Get(name string, v any) error {
 	if err := decoder.Decode(v); err != nil {
 		return fmt.Errorf("engine: reading save field %s: %w", name, err)
 	}
+	adopt(reflect.ValueOf(v), r.world)
 	return nil
 }
 
@@ -70,6 +73,7 @@ func (r *Reader) Get(name string, v any) error {
 type Book struct {
 	Sections []Section // written and restored in this order
 	Hashers  []Hasher  // hashed in this order
+	World    uint32    // the identity of the world whose entities a restore decodes
 }
 
 // Save writes every section's fields as one JSON object, in section order.
@@ -98,6 +102,7 @@ func (b *Book) Save(dst io.Writer) error {
 
 // Restore gives every section the save, in section order.
 func (b *Book) Restore(r *Reader) error {
+	r.world = b.World
 	for _, s := range b.Sections {
 		if err := s.Restore(r); err != nil {
 			return err

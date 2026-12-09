@@ -11,6 +11,7 @@ import (
 
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/events"
 	"github.com/BemusedVermin/achlydesa-heron/render/internal/stats"
 	"github.com/BemusedVermin/achlydesa-heron/render/internal/text"
 	"github.com/BemusedVermin/achlydesa-heron/render/internal/texture"
@@ -27,14 +28,17 @@ var (
 	errNoScene = errors.New("render: Viewer.Scene is nil")
 )
 
-// Viewer is an ebiten.Game that runs one Step per Update and draws its Painters, the painters' and the Scene's sprites, the Scene's UI, a timings overlay and an entity inspector; its key and mouse use, set in Options, is also visible to Scene.Input.
-type Viewer struct {
+// Viewer is an ebiten.Game that injects the Scene's input events of type I, runs one Step per Update and draws its Painters, the painters' and the Scene's sprites, the Scene's UI, a timings overlay and an entity inspector; its key and mouse use, set in Options, is also visible to Scene.Input.
+type Viewer[I any] struct {
 	Sim    *engine.Engine
-	Scene  scene.Scene
+	Scene  scene.Scene[I]
 	Camera scene.Camera
+	// Input is the input event the Scene's events are injected as, registered with events.RegisterInput; Source is the source they are injected from.
+	Input  events.Event[I]
+	Source engine.Source
 	// Options holds every tunable choice of the viewer: start from DefaultOptions(); Update returns Options.Validate's error, and Draw draws nothing, while they are invalid. They may be changed between frames.
 	Options options.Options
-	// Paused stops the simulation: Update keeps handling the camera, inspector and painters and keeps calling Scene.Input, but does not Step or call Stepped. The actions Input returns while paused are queued, not dropped, and from the first update after resuming each Step takes the oldest queued actions, at most core.MaxInputActions a tick, so orders a game issues while paused take effect, in order, from the first tick after it resumes, and every tick's recorded input is exactly what it stepped. Options.Keys.Pause toggles it; the game may also set it (a Scene holding the *Viewer can read it, e.g. to issue orders only while paused). The queue only grows while paused, by what Input returns.
+	// Paused stops the simulation: Update keeps handling the camera, inspector and painters and keeps calling Scene.Input, but does not inject, Step or call Stepped. The events Input returns while paused are queued, not dropped, and from the first update after resuming each tick takes the oldest queued events, as many as the engine's InputLimit, so orders a game issues while paused take effect, in order, from the first tick after it resumes. Options.Keys.Pause toggles it; the game may also set it (a Scene holding the *Viewer can read it, e.g. to issue orders only while paused). The queue only grows while paused, by what Input returns.
 	Paused bool
 	// Painters are the game's world drawing, run in order under the sprites; their sprites come before the Scene's.
 	Painters []scene.Painter
@@ -43,7 +47,7 @@ type Viewer struct {
 	optErr      error
 	help        string
 	keys        []ebiten.Key
-	actions     []core.InputAction
+	inputs      []I
 	sprites     []scene.Sprite
 	timings     []engine.Timing
 	stats       stats.Steps
@@ -62,7 +66,9 @@ type Viewer struct {
 	inspectW    int
 	stepErr     string
 	queueErr    string
-	queue       []core.InputAction
+	queue       []I
+	modules     []engine.ModuleCount
+	injectErr   string
 	shown       core.Entity
 	frames      int
 	w, h        int
@@ -90,8 +96,8 @@ func (p *pinState) target(hovered core.Entity, clicked bool) core.Entity {
 	return hovered
 }
 
-// Update handles the viewer's keys and mouse, then runs one simulation tick; a Step error is shown in the overlay and the game keeps running.
-func (v *Viewer) Update() error {
+// Update handles the viewer's keys and mouse, then runs one simulation tick; a Step error is shown in the overlay and the game keeps running, except an *engine.RuleError, which failed the engine and so is returned to end the game.
+func (v *Viewer[I]) Update() error {
 	if v.Sim == nil {
 		return errNoSim
 	}
@@ -110,20 +116,33 @@ func (v *Viewer) Update() error {
 			return err
 		}
 	}
-	v.actions = v.Scene.Input(v.Sim, v.Camera, v.w, v.h, v.actions)
-	if c := v.Options.Input.QueueCap; len(v.actions) > c {
-		v.queueErr = "input queue full: dropped " + strconv.Itoa(len(v.actions)-c) + " actions past Options.Input.QueueCap " + strconv.Itoa(c) + " at tick " + strconv.FormatUint(v.Sim.Tick(), 10) + "\n"
-		v.actions = v.queue[:copy(v.queue[:c], v.actions)]
+	v.inputs = v.Scene.Input(v.Sim, v.Camera, v.w, v.h, v.inputs)
+	if c := v.Options.Input.QueueCap; len(v.inputs) > c {
+		v.queueErr = "input queue full: dropped " + strconv.Itoa(len(v.inputs)-c) + " events past Options.Input.QueueCap " + strconv.Itoa(c) + " at tick " + strconv.FormatUint(v.Sim.Tick(), 10) + "\n"
+		v.inputs = v.queue[:copy(v.queue[:c], v.inputs)]
 		v.dirty = true
 	}
 	if v.Paused {
 		return nil
 	}
-	n := min(len(v.actions), core.MaxInputActions)
+	n := 0
+	for ; n < len(v.inputs); n++ {
+		err := engine.Inject(v.Sim, v.Source, v.Input, v.inputs[n])
+		if errors.Is(err, engine.ErrInputFull) {
+			break
+		}
+		if err != nil {
+			v.injectErr = "dropped an input event at tick " + strconv.FormatUint(v.Sim.Tick(), 10) + ": " + err.Error() + "\n"
+			v.dirty = true
+		}
+	}
+	v.inputs = v.inputs[:copy(v.inputs, v.inputs[n:])]
 	start := time.Now()
-	err := v.Sim.Step(core.Input{Actions: v.actions[:n]})
+	err := v.Sim.Step()
 	v.stats.Add(start, time.Since(start))
-	v.actions = v.actions[:copy(v.actions, v.actions[n:])]
+	if _, failed := errors.AsType[*engine.RuleError](err); failed {
+		return err
+	}
 	if err != nil {
 		v.stepErr = "last step error, tick " + strconv.FormatUint(v.Sim.Tick(), 10) + ": " + err.Error()
 		v.dirty = true
@@ -133,7 +152,7 @@ func (v *Viewer) Update() error {
 }
 
 // checkOptions validates Options when they have changed since the last check, rebuilding what depends on them; it returns the standing validation error.
-func (v *Viewer) checkOptions() error {
+func (v *Viewer[I]) checkOptions() error {
 	if v.Options == v.checked && v.help != "" {
 		return v.optErr
 	}
@@ -143,8 +162,8 @@ func (v *Viewer) checkOptions() error {
 		return v.optErr
 	}
 	if c := v.Options.Input.QueueCap; c != cap(v.queue) {
-		v.queue = make([]core.InputAction, c)
-		v.actions = v.queue[:copy(v.queue, v.actions)]
+		v.queue = make([]I, c)
+		v.inputs = v.queue[:copy(v.queue, v.inputs)]
 	}
 	if v.Options.Stats.Window != v.checked.Stats.Window || v.stats.Size() == 0 {
 		v.stats.Resize(v.Options.Stats.Window)
@@ -156,7 +175,7 @@ func (v *Viewer) checkOptions() error {
 }
 
 // checkKeys fails if a painter binds a key outside ebiten's range or one already bound by the Viewer or an earlier painter; it does not allocate unless it fails.
-func (v *Viewer) checkKeys() error {
+func (v *Viewer[I]) checkKeys() error {
 	v.keys = v.keys[:0]
 	for _, k := range [...]ebiten.Key{v.Options.Keys.Overlay, v.Options.Keys.Inspector, v.Options.Keys.Pause} {
 		if k != options.KeyNone {
@@ -185,7 +204,7 @@ func keyPressed(k ebiten.Key) bool {
 	return k != options.KeyNone && inpututil.IsKeyJustPressed(k)
 }
 
-func (v *Viewer) handleInput() {
+func (v *Viewer[I]) handleInput() {
 	o := &v.Options
 	if v.Camera.Scale <= 0 {
 		v.Camera.Scale = o.Camera.StartScale
@@ -215,7 +234,7 @@ func (v *Viewer) handleInput() {
 }
 
 // Draw runs the painters, draws their sprites and the scene's, the scene's UI, then the overlay and the inspector.
-func (v *Viewer) Draw(screen *ebiten.Image) {
+func (v *Viewer[I]) Draw(screen *ebiten.Image) {
 	if v.Sim == nil || v.Scene == nil || v.Camera.Scale <= 0 || v.checkOptions() != nil {
 		return
 	}
@@ -269,7 +288,7 @@ func (v *Viewer) Draw(screen *ebiten.Image) {
 }
 
 // drawSprites draws each sprite in order, merging runs of sprites that share an image into one DrawTriangles32 call.
-func (v *Viewer) drawSprites(screen *ebiten.Image, w, h int) {
+func (v *Viewer[I]) drawSprites(screen *ebiten.Image, w, h int) {
 	v.quadVs, v.quadIs, v.quadImg = v.quadVs[:0], v.quadIs[:0], nil
 	for i := range v.sprites {
 		sp := &v.sprites[i]
@@ -308,12 +327,12 @@ func (v *Viewer) drawSprites(screen *ebiten.Image, w, h int) {
 			hw, hh = sp.HalfW*s, sp.HalfH*s
 		}
 		sin, cos := sp.SinCos()
-		v.quadVs, v.quadIs = texture.AppendQuad(v.quadVs, v.quadIs, src, x, y, hw, hh, sin, cos, tint)
+		v.quadVs, v.quadIs = texture.AppendQuad(v.quadVs, v.quadIs, src, x, y, hw, hh, sin, cos, tint, sp.MirrorHorizontal, sp.MirrorVertical)
 	}
 	v.flushQuads(screen)
 }
 
-func (v *Viewer) flushQuads(screen *ebiten.Image) {
+func (v *Viewer[I]) flushQuads(screen *ebiten.Image) {
 	if len(v.quadIs) > 0 && v.quadImg != nil {
 		v.triDraw.Filter = v.Options.Draw.Filter
 		v.triDraw.ColorScaleMode = ebiten.ColorScaleModePremultipliedAlpha
@@ -322,7 +341,7 @@ func (v *Viewer) flushQuads(screen *ebiten.Image) {
 	v.quadVs, v.quadIs = v.quadVs[:0], v.quadIs[:0]
 }
 
-func (v *Viewer) ring(screen *ebiten.Image, i, w, h int, c color.RGBA) {
+func (v *Viewer[I]) ring(screen *ebiten.Image, i, w, h int, c color.RGBA) {
 	sp := &v.sprites[i]
 	x, y := v.Camera.ToScreen(sp.At, w, h)
 	s, minPx, d := v.Camera.Scale, v.Options.Camera.PickPixels, &v.Options.Draw
@@ -344,7 +363,7 @@ func (v *Viewer) ring(screen *ebiten.Image, i, w, h int, c color.RGBA) {
 }
 
 // rectPath sets v.shape to the closed outline of a 2*hw by 2*hh pixel rectangle centred at screen (x, y), rotated by sp's Angle.
-func (v *Viewer) rectPath(x, y, hw, hh float32, sp *scene.Sprite) {
+func (v *Viewer[I]) rectPath(x, y, hw, hh float32, sp *scene.Sprite) {
 	sin, cos := sp.SinCos()
 	v.shape.Reset()
 	for i, c := range [4][2]float32{{-hw, -hh}, {hw, -hh}, {hw, hh}, {-hw, hh}} {
@@ -358,16 +377,17 @@ func (v *Viewer) rectPath(x, y, hw, hh float32, sp *scene.Sprite) {
 	v.shape.Close()
 }
 
-func (v *Viewer) refresh(target core.Entity) {
+func (v *Viewer[I]) refresh(target core.Entity) {
 	v.dirty = false
 	v.timings = v.Sim.Probe.Timings(v.timings[:0])
 	v.buf = v.buf[:0]
 	if v.Paused {
 		v.buf = append(v.buf, "paused, "...)
-		v.buf = strconv.AppendInt(v.buf, int64(len(v.actions)), 10)
-		v.buf = append(v.buf, " input actions queued\n"...)
+		v.buf = strconv.AppendInt(v.buf, int64(len(v.inputs)), 10)
+		v.buf = append(v.buf, " input events queued\n"...)
 	}
-	v.buf = text.AppendOverlay(v.buf, v.Sim.Tick(), v.stats.Summary(), v.Sim.Probe.Counters(), v.timings)
+	v.modules = v.Sim.Probe.ModuleCounters(v.modules[:0])
+	v.buf = text.AppendOverlay(v.buf, v.Sim.Tick(), v.stats.Summary(), v.Sim.Probe.Counters(), v.modules, v.timings)
 	v.buf = append(v.buf, v.help...)
 	for _, p := range v.Painters {
 		v.buf = p.AppendOverlay(v.buf)
@@ -377,6 +397,7 @@ func (v *Viewer) refresh(target core.Entity) {
 	}
 	v.buf = append(v.buf, '\n')
 	v.buf = append(v.buf, v.queueErr...)
+	v.buf = append(v.buf, v.injectErr...)
 	v.buf = append(v.buf, v.stepErr...)
 	v.overlay = string(v.buf)
 	v.shown = target
@@ -405,7 +426,7 @@ func (v *Viewer) refresh(target core.Entity) {
 }
 
 // Layout uses the window's size as the screen's, one pixel per pixel.
-func (v *Viewer) Layout(outsideWidth, outsideHeight int) (int, int) {
+func (v *Viewer[I]) Layout(outsideWidth, outsideHeight int) (int, int) {
 	v.w, v.h = outsideWidth, outsideHeight
 	return outsideWidth, outsideHeight
 }

@@ -249,7 +249,7 @@ func (t *TriggerIndex) inScope(sc ScopeReference, carrier, subject core.Entity) 
 	}
 }
 
-// Handlers appends the triggers listening to an event type about subject (events.Source).
+// Handlers appends the triggers listening to an event type about subject (events.HandlerSource).
 func (t *TriggerIndex) Handlers(_ privilege.Token, event uint16, subject core.Entity, buf []events.Handler) []events.Handler {
 	for _, x := range t.byEvent[event] {
 		d := content.Get(t.a.dependencies.Content, t.ref(x.def))
@@ -261,10 +261,10 @@ func (t *TriggerIndex) Handlers(_ privilege.Token, event uint16, subject core.En
 	return buf
 }
 
-// Run runs a trigger's effects for its carrier (events.Source).
+// Run runs a trigger's effects for its carrier (events.HandlerSource).
 func (t *TriggerIndex) Run(_ privilege.Token, h events.Handler, subject core.Entity) {
 	d := content.Get(t.a.dependencies.Content, t.ref(h.Argument))
-	t.intent = Intent{Agent: h.Carrier, Target: subject}
+	t.intent = Intent{Agent: h.Carrier, Object: subject}
 	t.a.host.RunEffects(d.Run, h.Carrier, &t.intent, 0, 0)
 }
 

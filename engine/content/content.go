@@ -12,10 +12,12 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/loading"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/privilege"
+	"github.com/BemusedVermin/achlydesa-heron/engine/internal/sealing"
 )
 
 // Schema is the definition kinds a game registers, shared by every Definitions built from it.
 type Schema struct {
+	guard  *sealing.Guard
 	kinds  []kind
 	byName map[string]uint16
 	byType map[reflect.Type]uint16
@@ -27,8 +29,14 @@ type kind struct {
 	newStore func() store
 }
 
+// Guard sets the flag that closes the schema to registration, which the registry shares among its schemas.
+func (s *Schema) Guard(g *sealing.Guard) { s.guard = g }
+
 // Register adds a kind of definition decoded from [kind.<name>] sections and returns its index.
 func Register[D any](s *Schema, name string) (uint16, error) {
+	if err := s.guard.Check(); err != nil {
+		return 0, err
+	}
 	if s.byName == nil {
 		s.byName, s.byType = map[string]uint16{}, map[reflect.Type]uint16{}
 	}
@@ -91,7 +99,7 @@ func (d *Definitions) Schema() *Schema { return d.schema }
 // Hook sets how the named kind loads.
 func (d *Definitions) Hook(kindName string, h Hooks) error {
 	k, ok := d.schema.byName[kindName]
-	if !ok {
+	if !ok || int(k) >= len(d.hooks) {
 		return fmt.Errorf("engine: definition kind %q is not registered", kindName)
 	}
 	d.hooks[k] = h
@@ -109,7 +117,7 @@ func (d *Definitions) Namespace(_ privilege.Token, ns string, fn NamespaceFuncti
 
 // KindName returns a kind's name in data, or "" for an unknown kind.
 func (d *Definitions) KindName(kind uint16) string {
-	if int(kind) >= len(d.schema.kinds) {
+	if d == nil || int(kind) >= len(d.schema.kinds) {
 		return ""
 	}
 	return d.schema.kinds[kind].name
@@ -117,7 +125,7 @@ func (d *Definitions) KindName(kind uint16) string {
 
 // ID returns the ID of the named definition of a kind.
 func (d *Definitions) ID(kind uint16, name string) (uint32, bool) {
-	if int(kind) >= len(d.stores) {
+	if d == nil || int(kind) >= len(d.stores) {
 		return 0, false
 	}
 	return d.stores[kind].id(name)
@@ -125,7 +133,7 @@ func (d *Definitions) ID(kind uint16, name string) (uint32, bool) {
 
 // NameOf returns the name in data of definition id of a kind, or "" for none.
 func (d *Definitions) NameOf(kind uint16, id uint32) string {
-	if int(kind) >= len(d.stores) {
+	if d == nil || int(kind) >= len(d.stores) {
 		return ""
 	}
 	return d.stores[kind].name(id)
@@ -139,7 +147,7 @@ func (d *Definitions) ReferenceName(kind uint16, id uint32) (string, string) {
 // ReferenceByName returns the kind and ID of a definition named in a save.
 func (d *Definitions) ReferenceByName(kindName, name string) (uint16, uint32, error) {
 	k, ok := d.schema.byName[kindName]
-	if !ok {
+	if !ok || int(k) >= len(d.stores) {
 		return 0, 0, fmt.Errorf("unknown definition kind %q", kindName)
 	}
 	id, ok := d.stores[k].id(name)
@@ -149,7 +157,7 @@ func (d *Definitions) ReferenceByName(kindName, name string) (uint16, uint32, er
 	return k, id, nil
 }
 
-// Get returns the definition a reference points to, or nil if it points to none or to a kind other than D.
+// Get returns the definition a reference points to, or nil if it points to none, to a kind other than D or past the definitions; a reference carries no registry, so one from another registry's data names whatever those definitions hold at its kind and ID.
 func Get[D any](d *Definitions, ref core.Reference[D]) *D {
 	if d == nil || ref.ID() == 0 || int(ref.Kind()) >= len(d.stores) {
 		return nil
@@ -165,13 +173,19 @@ func Get[D any](d *Definitions, ref core.Reference[D]) *D {
 	return items[ref.ID()]
 }
 
-// Lookup returns the reference to a definition by its name in data, for setup code such as spawning a scene.
+// Lookup returns the reference to a definition by its name in data, for setup code such as spawning a scene; D must be a kind of d's registry.
 func Lookup[D any](d *Definitions, name string) (core.Reference[D], bool) {
+	if d == nil {
+		return core.Reference[D]{}, false
+	}
 	kind, ok := d.schema.byType[reflect.TypeFor[D]()]
+	if !ok || int(kind) >= len(d.stores) {
+		return core.Reference[D]{}, false
+	}
+	t, ok := d.stores[kind].(*table[D])
 	if !ok {
 		return core.Reference[D]{}, false
 	}
-	t := d.stores[kind].(*table[D])
 	id, ok := t.byName[name]
 	if !ok || t.items[id] == nil {
 		return core.Reference[D]{}, false

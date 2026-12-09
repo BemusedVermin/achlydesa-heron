@@ -2,6 +2,7 @@ package world
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"iter"
 	"math/bits"
@@ -34,6 +35,9 @@ type World struct {
 
 	ecs        *ecs.World
 	schema     *Schema
+	owner      uint32 // the schema's identity, which a handle must carry to be used here
+	identity   uint32 // this world's own identity, which every entity it issues carries
+	limit      uint32 // one past the highest entity ID the pool has issued, to refuse an entity of another world
 	log        *Log
 	codec      snapshot.Codec
 	tables     []tableStore
@@ -41,6 +45,7 @@ type World struct {
 	arkTable   [256]int16
 	filters    map[[5]uint16]any
 	owned      lookup.Owned
+	ownLimit   int // the most own resources an entity may have, at most 64
 	despawners []Despawner
 	releasers  []Releaser
 	dirty      []uint16
@@ -55,15 +60,19 @@ type World struct {
 	cascadeStack []core.Entity // owners whose resources a despawn has yet to collect
 }
 
-// New returns an empty world with a table for every registered type, whose queued changes go to log, and the Controller that only the engine's wiring holds.
+// New returns an empty world with a table for every registered type, whose queued changes go to log, and the Controller that only the engine's wiring holds; the world's identity is codec.World, which must be unique among live worlds and not 0.
 func New(schema *Schema, log *Log, codec snapshot.Codec) (*World, *Controller, error) {
 	if err := schema.init(); err != nil {
 		return nil, nil, err
 	}
-	w := &World{
-		ecs: ecs.NewWorld(), schema: schema, log: log, codec: codec,
-		filters: map[[5]uint16]any{}, reserveTarget: 64, ResourceOf: schema.resourceOf,
+	if codec.World == 0 {
+		return nil, nil, errors.New("engine: a world needs an identity")
 	}
+	w := &World{
+		ecs: ecs.NewWorld(), schema: schema, owner: schema.owner, identity: codec.World, log: log, codec: codec,
+		filters: map[[5]uint16]any{}, reserveTarget: 64, ResourceOf: schema.resourceOf, ownLimit: 64,
+	}
+	w.limit = uint32(len(w.ecs.Unsafe().DumpEntities().Entities))
 	for i := range w.arkTable {
 		w.arkTable[i] = -1
 	}
@@ -95,9 +104,29 @@ func (w *World) onDespawn(d Despawner) { w.despawners = append(w.despawners, d) 
 // onRelease adds a subsystem to tell before a resource is released.
 func (w *World) onRelease(r Releaser) { w.releasers = append(w.releasers, r) }
 
-// Alive reports whether e is an entity that exists now.
+// has reports whether table id of the schema owner names is one of w's.
+func (w *World) has(owner uint32, id uint16) bool { return owner == w.owner && int(id) < len(w.tables) }
+
+// Alive reports whether e is an entity that exists now; an entity of another world, or one decoded and not adopted, is not.
 func (w *World) Alive(e core.Entity) bool {
-	return !e.IsZero() && w.ecs.Alive(e.Raw(privilege.Token{}))
+	return e.World(privilege.Token{}) == w.identity && w.alive(e.Raw(privilege.Token{}))
+}
+
+// Adopt returns an entity decoded from JSON, such as one a module's snapshot held, as this world's own, so a module's Bind can rebind what its Restore decoded; an entity of this world comes back as it is, and one of another world as the zero Entity.
+func (w *World) Adopt(e core.Entity) core.Entity {
+	if world := e.World(privilege.Token{}); world != 0 && world != w.identity {
+		return core.Entity{}
+	}
+	return w.wrap(e.Raw(privilege.Token{}))
+}
+
+func (w *World) wrap(e ecs.Entity) core.Entity { return core.Wrap(privilege.Token{}, w.identity, e) }
+
+// newEntity creates an entity in the pool and notes how far the pool reaches.
+func (w *World) newEntity() ecs.Entity {
+	e := w.ecs.NewEntity()
+	w.limit = max(w.limit, e.ID()+1)
+	return e
 }
 
 // Despawn queues removing an entity and every entity it owns through resource_of, interrupting every action that runs on, holds or targets any of them.
@@ -112,18 +141,18 @@ func (w *World) spawn() (core.Entity, error) {
 	} else if w.ecs.IsLocked() {
 		return core.Entity{}, fmt.Errorf("engine: spawn reserve exhausted while a query runs")
 	} else {
-		e = w.ecs.NewEntity()
+		e = w.newEntity()
 	}
 	w.spawnedSinceCommit++
 	w.setBorn(e)
-	return core.Wrap(privilege.Token{}, e), nil
+	return w.wrap(e), nil
 }
 
 // create returns a new live entity with no components at once, for a commit that spawns children.
 func (w *World) create() core.Entity {
-	e := w.ecs.NewEntity()
+	e := w.newEntity()
 	w.setBorn(e)
-	return core.Wrap(privilege.Token{}, e)
+	return w.wrap(e)
 }
 
 func (w *World) setBorn(e ecs.Entity) {
@@ -157,7 +186,7 @@ func (w *World) refill() {
 	}
 	w.spawnedSinceCommit = 0
 	for len(w.reserve) < w.reserveTarget {
-		w.reserve = append(w.reserve, w.ecs.NewEntity())
+		w.reserve = append(w.reserve, w.newEntity())
 	}
 }
 
@@ -176,7 +205,7 @@ func (w *World) relateNow(e, to core.Entity, table uint16) error {
 	return w.relate(e.Raw(privilege.Token{}), to.Raw(privilege.Token{}), table)
 }
 
-func (w *World) alive(e ecs.Entity) bool { return !e.IsZero() && w.ecs.Alive(e) }
+func (w *World) alive(e ecs.Entity) bool { return !e.IsZero() && e.ID() < w.limit && w.ecs.Alive(e) }
 
 func (w *World) relate(e, to ecs.Entity, table uint16) error {
 	if table != 0 {
@@ -188,11 +217,11 @@ func (w *World) relate(e, to ecs.Entity, table uint16) error {
 		return nil
 	}
 	var used uint64
-	for r := range w.Resources(core.Wrap(privilege.Token{}, to)) {
+	for r := range w.Resources(w.wrap(to)) {
 		used |= 1 << w.resourceOf(r.Raw(privilege.Token{})).bit
 	}
-	if used == ^uint64(0) {
-		return errOwnLimit
+	if bits.TrailingZeros64(^used) >= w.ownLimit {
+		return fmt.Errorf("engine: an entity has at most %d own resources", w.ownLimit)
 	}
 	if !old.IsZero() {
 		w.unrelate(e, 0)
@@ -209,7 +238,7 @@ func (w *World) unrelate(e ecs.Entity, table uint16) {
 		return
 	}
 	for _, r := range w.releasers {
-		r.Release(privilege.Token{}, core.Wrap(privilege.Token{}, e))
+		r.Release(privilege.Token{}, w.wrap(e))
 	}
 	w.owned.Remove(w.tables[0].target(e), e)
 	w.tables[0].remove(e)
@@ -229,7 +258,7 @@ func (w *World) resources(owner core.Entity, yield func(core.Entity) bool) {
 		return
 	}
 	for _, r := range w.owned.Of(owner.Raw(privilege.Token{})) {
-		if !yield(core.Wrap(privilege.Token{}, r)) {
+		if !yield(w.wrap(r)) {
 			return
 		}
 	}
@@ -237,7 +266,10 @@ func (w *World) resources(owner core.Entity, yield func(core.Entity) bool) {
 
 // OwnerOf returns the entity a resource belongs to, or the zero entity.
 func (w *World) OwnerOf(resource core.Entity) core.Entity {
-	return core.Wrap(privilege.Token{}, w.ownership.target(resource.Raw(privilege.Token{})))
+	if !w.Alive(resource) {
+		return core.Entity{}
+	}
+	return w.wrap(w.ownership.target(resource.Raw(privilege.Token{})))
 }
 
 // resourceOwner returns the owner of a live resource and the bit that marks it among its owner's resources, and whether it is one.
@@ -247,7 +279,7 @@ func (w *World) resourceOwner(resource core.Entity) (owner core.Entity, bit uint
 	if ro == nil {
 		return core.Entity{}, 0, false
 	}
-	return core.Wrap(privilege.Token{}, w.ownership.m.GetRelationUnchecked(e)), ro.bit, true
+	return w.wrap(w.ownership.m.GetRelationUnchecked(e)), ro.bit, true
 }
 
 // ownedBy returns an owner's resources in order, valid until the next change.
@@ -384,7 +416,7 @@ func Inspect(w *World, e core.Entity, buf []Entry) []Entry {
 		st := w.tables[ti]
 		en := Entry{Name: w.schema.tables[ti].name, Value: reflect.NewAt(st.typ(), st.ptr(e.Raw(privilege.Token{}))).Elem().Interface()}
 		if w.schema.tables[ti].rel {
-			en.Target = core.Wrap(privilege.Token{}, st.target(e.Raw(privilege.Token{})))
+			en.Target = w.wrap(st.target(e.Raw(privilege.Token{})))
 		}
 		buf = append(buf, en)
 	}
@@ -396,5 +428,5 @@ func Inspect(w *World, e core.Entity, buf []Entry) []Entry {
 
 // target returns what e links to through the relation at table index i, or the zero entity.
 func (w *World) target(table uint16, e core.Entity) core.Entity {
-	return core.Wrap(privilege.Token{}, w.tables[table].target(e.Raw(privilege.Token{})))
+	return w.wrap(w.tables[table].target(e.Raw(privilege.Token{})))
 }

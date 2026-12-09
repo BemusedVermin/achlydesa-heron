@@ -12,6 +12,7 @@ import (
 	engine "github.com/BemusedVermin/achlydesa-heron/engine"
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/physics"
 	"github.com/BemusedVermin/achlydesa-heron/render/scene"
 	"github.com/BemusedVermin/achlydesa-heron/std/hexspace"
 	"github.com/hajimehoshi/ebiten/v2"
@@ -22,7 +23,7 @@ func near(a, b float32) bool { return math.Abs(float64(a-b)) < 1e-3 }
 func TestHexRangeCoversView(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for _, o := range []hexspace.Orientation{hexspace.PointyTop, hexspace.FlatTop} {
-		cfg := hexspace.Config{CellSize: 2, LayerSpacing: 1.5, ChunkSize: 8, Orientation: o, TicksPerSecond: 60}
+		cfg := hexspace.Config{CellSize: 2, LayerSpacing: 1.5, ChunkSize: 8, Orientation: o, TicksPerSecond: 60, Physics: physics.DefaultConfig()}
 		_, sp, _, _ := testSpace(t, cfg)
 		g := newHexGeom(cfg)
 		for range 50 {
@@ -95,7 +96,7 @@ func TestAppendHexFan(t *testing.T) {
 
 func testTerrain(t *testing.T) (*engine.Engine, hexSpace, [3]core.Reference[hexspace.Terrain]) {
 	t.Helper()
-	sim, sp, refs, _ := testSpace(t, hexspace.Config{CellSize: 1, LayerSpacing: 1, ChunkSize: 8, Orientation: hexspace.PointyTop, TicksPerSecond: 60})
+	sim, sp, refs, _ := testSpace(t, hexspace.Config{CellSize: 1, LayerSpacing: 1, ChunkSize: 8, Orientation: hexspace.PointyTop, TicksPerSecond: 60, Physics: physics.DefaultConfig()})
 	return sim, sp, refs
 }
 
@@ -124,13 +125,12 @@ func testSpace(t *testing.T, cfg hexspace.Config) (*engine.Engine, hexSpace, [3]
 		}
 		refs[i] = ref
 	}
-	sp, ok := sim.Space.Instance().(hexSpace)
+	hs, ok := hexspace.From(sim.Modules)
 	if !ok {
-		t.Fatalf("engine space %T is not a hexSpace", sim.Space.Instance())
+		t.Fatal("the engine has no hexspace module")
 	}
-	hs, _ := hexspace.From(sim.Space)
 	hs.GenerateTerrainAt(0, 0, 0)
-	return sim, sp, refs, &hexBodies{Position: h.Position, Body: h.Body}
+	return sim, hs, refs, &hexBodies{Position: h.Position, Body: h.Body}
 }
 
 func TestTerrainTilesGroupByImage(t *testing.T) {
@@ -152,7 +152,7 @@ func TestTerrainTilesGroupByImage(t *testing.T) {
 	}
 	g := newHexGeom(sp.Config())
 	if cells := 0; !v.collectTerrain(sim, cam, g, 400, 300, 0, white, &cells) {
-		t.Fatal("terrain not drawn at 20 px per metre")
+		t.Fatal("terrain not drawn at 20 px per world unit")
 	}
 	if calls != 4 {
 		t.Errorf("TerrainTile called %d times, want once per distinct ref (4)", calls)
@@ -178,7 +178,7 @@ func TestTerrainTilesGroupByImage(t *testing.T) {
 }
 
 func TestCollectTerrainDoesNotAllocate(t *testing.T) {
-	sim, sp, refs, bodies := testSpace(t, hexspace.Config{CellSize: 1, LayerSpacing: 1, ChunkSize: 8, Orientation: hexspace.PointyTop, TicksPerSecond: 60})
+	sim, sp, refs, bodies := testSpace(t, hexspace.Config{CellSize: 1, LayerSpacing: 1, ChunkSize: 8, Orientation: hexspace.PointyTop, TicksPerSecond: 60, Physics: physics.DefaultConfig()})
 	img := ebiten.NewImage(4, 4)
 	v := &hexView{Options: defaultHexOptions()}
 	v.sp = sp

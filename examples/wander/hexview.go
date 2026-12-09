@@ -4,7 +4,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"image"
 	"image/color"
 	"math"
@@ -32,7 +31,7 @@ const (
 
 var errNoSim = errors.New("wander: no engine passed to the hexView")
 
-// hexSpace is what a hexView needs of the engine's space instance, which it reads from Engine.Space on every call, so one hexView serves any engine whose space is a hexspace.
+// hexSpace is what a hexView needs of the engine's hexspace module, which it finds among Engine.Modules on every call, so one hexView serves any engine with a hexspace.
 type hexSpace interface {
 	Config() hexspace.Config
 	LoadedChunks(buf []hexspace.ChunkCoordinate) []hexspace.ChunkCoordinate
@@ -87,9 +86,9 @@ func (v *hexView) check(s *engine.Engine) error {
 	if s == nil {
 		return errNoSim
 	}
-	sp, ok := s.Space.Instance().(hexSpace)
+	sp, ok := hexspace.From(s.Modules)
 	if !ok {
-		return fmt.Errorf("wander: the engine's space %T lacks the hexSpace methods", s.Space.Instance())
+		return errors.New("wander: the engine has no hexspace module")
 	}
 	v.sp = sp
 	if v.valid && v.Options == v.checked {
@@ -182,7 +181,7 @@ func (v *hexView) Sprites(s *engine.Engine, _ scene.Camera, buf []scene.Sprite) 
 		if !draw {
 			continue
 		}
-		sp := scene.Sprite{Entity: e, At: p, Radius: row.B.Radius(), Color: mulColor(v.Options.Body, tint), Tint: tint}
+		sp := scene.Sprite{Entity: e, At: scene.Vector{X: p.X, Y: p.Y}, Radius: row.B.Radius(), Color: mulColor(v.Options.Body, tint), Tint: tint}
 		if v.BodyImage != nil {
 			sp.Image, sp.Src = v.BodyImage(e)
 		}
@@ -292,7 +291,7 @@ func (v *hexView) collectTerrain(sim *engine.Engine, cam scene.Camera, g hexGeom
 				*cells++
 				ch := v.chooseTile(sim, v.sp.TerrainAt(q, r, c.Layer), g, textured)
 				x, y := v.sp.CellCenter(q, r)
-				sx, sy := cam.ToScreen(core.Point{X: x, Y: y}, w, h)
+				sx, sy := cam.ToScreen(scene.Vector{X: x, Y: y}, w, h)
 				if ch.batch >= 0 {
 					b := &v.tiles.batches[ch.batch]
 					b.vs, b.is = appendHex(b.vs, b.is, sx, sy, &cx, &cy, &ch.u, &ch.v, tint)
@@ -332,7 +331,7 @@ func (v *hexView) drawGrid(screen *ebiten.Image, cam scene.Camera, g hexGeom, w,
 		q0, q1 := g.cols(r, x0, y0, x1, y1)
 		for q := q0; q <= q1; q++ {
 			x, y := v.sp.CellCenter(q, r)
-			sx, sy := cam.ToScreen(core.Point{X: x, Y: y}, w, h)
+			sx, sy := cam.ToScreen(scene.Vector{X: x, Y: y}, w, h)
 			v.path.MoveTo(sx+cx[0], sy+cy[0])
 			for i := 1; i < 4; i++ {
 				v.path.LineTo(sx+cx[i], sy+cy[i])

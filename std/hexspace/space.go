@@ -1,4 +1,4 @@
-// Package hexspace is a hex-and-depth space: axial hex cells on stacked depth layers, laid out by a game's Config, with motion, terrain collision and parts that follow their owners.
+// Package hexspace is a hex-and-depth space: axial hex cells on stacked depth layers, laid out by a game's Config, with motion, collision and parts that follow their owners, all done by the physics module, which hexspace feeds its bodies and, as a static source, its solid cells.
 package hexspace
 
 import (
@@ -14,31 +14,43 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/module"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
 	"github.com/BemusedVermin/achlydesa-heron/engine/world"
+	"github.com/BemusedVermin/achlydesa-heron/physics"
+	"github.com/BemusedVermin/achlydesa-heron/physics/broadphase"
+	"github.com/BemusedVermin/achlydesa-heron/physics/geometry"
 	"github.com/BemusedVermin/achlydesa-heron/std/shapes"
 )
 
-// Position is where an entity is; Z is its layer.
-type Position struct{ p core.Point }
+// Position is where an entity is, in metres; Z is its layer. Place sets it; a BodyPart without one takes its anchor's in the motion pass.
+type Position struct{ p geometry.Point }
 
 // Point returns the position.
-func (p *Position) Point() core.Point { return p.p }
+func (p *Position) Point() geometry.Point { return p.p }
 
-// Body is the circle an entity occupies for terrain collision and, if solid, for blocking other solid bodies.
-type Body struct {
-	radius float32
-	solid  bool
+// Cell is an opaque cell this package packs from axial coordinates and a layer with MakeCell.
+type Cell uint64
+
+// Step is one traversable move to a neighbouring cell and what it costs, in metres.
+type Step struct {
+	To   Cell
+	Cost float32
 }
+
+// Body is the circle an entity occupies for terrain collision and, with a Solid marker, for blocking other solid bodies; motion moves an entity only if it has one.
+type Body struct{ radius float32 }
+
+// Solid marks a Body that blocks, and is blocked by, other solid bodies; template `solid = {}`. Games add and remove it with the Handles.Solid table, which queues the change in the command log.
+type Solid struct{}
+
+// BodyPart marks an entity that follows its owner instead of moving itself, and that its owner's Parts lists when it has a Hitbox; template `body_part = {}`. An entity with a Body moves itself even if it has the marker.
+type BodyPart struct{}
 
 // Radius returns the body's radius in metres.
 func (b *Body) Radius() float32 { return b.radius }
 
-// Solid reports whether the body blocks, and is blocked by, other solid bodies.
-func (b *Body) Solid() bool { return b.solid }
-
-// UnmarshalTOML decodes { radius = metres, solid = bool } from a template; solid is optional and false when absent.
+// UnmarshalTOML decodes { radius = metres } from a template.
 func (b *Body) UnmarshalTOML(v any) error {
 	m, ok := v.(map[string]any)
 	if !ok {
@@ -52,12 +64,6 @@ func (b *Body) UnmarshalTOML(v any) error {
 				return fmt.Errorf("hexspace: body radius must be a non-negative number, got %v", x)
 			}
 			b.radius = float32(f)
-		case "solid":
-			t, ok := x.(bool)
-			if !ok {
-				return fmt.Errorf("hexspace: body solid must be a boolean, got %v", x)
-			}
-			b.solid = t
 		default:
 			return fmt.Errorf("hexspace: body has unknown field %q", k)
 		}
@@ -110,12 +116,14 @@ func (h *Hitbox) part(e core.Entity) shapes.Part {
 	return shapes.Part{Entity: e, X: h.X, Y: h.Y, Radius: h.Radius, HalfX: h.HalfX, HalfY: h.HalfY}
 }
 
-// Steer is the movement an entity wants, written by policies and effects: a direction in the plane and a speed in metres per second.
-type Steer struct {
-	X     float32 `toml:"x"`
-	Y     float32 `toml:"y"`
-	Speed float32 `toml:"speed"`
+// Heading is the planar direction a body wants to move in, of any length, normalised by motion; the zero Heading stands still. It is not the aim, which is Facing. Template `heading = { x = 1, y = 0 }`.
+type Heading struct {
+	X float32 `toml:"x"`
+	Y float32 `toml:"y"`
 }
+
+// Speed is how fast a body wants to move along its Heading, in metres per second; zero or less stands still. Template `speed = 1.4`.
+type Speed float32
 
 // Terrain is a terrain type decoded from a [terrain.<name>] section.
 type Terrain struct {
@@ -133,16 +141,19 @@ type ChunkCoordinate struct{ Layer, CQ, CR int32 }
 
 type placement struct {
 	E core.Entity
-	P core.Point
+	P geometry.Point
 }
 
 // Handles holds hexspace's component tables, which are registry-wide and the same for every engine, and the Config they were registered with.
 type Handles struct {
-	Position world.Table[Position]      // read-only outside this package: read methods only, never Add or Remove
-	Body     world.Table[Body]          // read-only outside this package
-	Steer    world.Table[Steer]         // an input component that policies and effects write directly
-	Facing   world.Table[shapes.Facing] // an input component the game writes: which way a body faces, turning its parts' offsets and rectangles
-	Hitbox   world.Table[Hitbox]        // a part's offset and shape relative to its owner, from data
+	Position world.Table[Position]        // read-only outside this package: read methods only, never Add or Remove
+	Body     world.Table[Body]            // read-only outside this package
+	Solid    world.Table[Solid]           // marker: the body blocks other solid bodies; add and remove it at run time
+	BodyPart world.Table[BodyPart]        // marker: the entity follows its owner and is one of its parts
+	Heading  world.Table[Heading]         // an input component the game writes: the direction a body moves in
+	Speed    world.Table[Speed]           // an input component the game writes: how fast a body moves
+	Facing   world.Table[geometry.Facing] // an input component the game writes: which way a body faces and aims, turning its parts' offsets and rectangles
+	Hitbox   world.Table[Hitbox]          // a part's offset and shape relative to its owner, from data
 	config   Config
 }
 
@@ -159,13 +170,17 @@ type Space struct {
 	content  *content.Definitions
 	chunks   map[ChunkCoordinate][]uint16
 	restored []ChunkCoordinate // chunks loaded at Save, which Bind regenerates
-	last     []uint16
-	lastKey  ChunkCoordinate
+	recent   [64]chunkSlot     // a direct-mapped cache of chunks, which only saves map lookups
 	scratch  []core.Reference[Terrain]
 	palette  []core.Reference[Terrain]
 	flags    []uint8
-	index    index
+	index    *broadphase.Index // every positioned entity as of the last index pass, for Near
+	entities []core.Entity     // the index's entries' entities; zero for a forgotten one
+	found    []int32           // scratch for index queries
+	bodies   *physics.World    // the solid bodies of one motion pass, and the terrain through Static
+	hexagon  geometry.Shape    // a cell's outline
 	solids   solidSet
+	failure  error   // building the physics, reported by Bind
 	extent   float32 // the largest hitbox Extent as of the last index pass
 	queries  uint64
 }
@@ -186,10 +201,19 @@ func Register(r *engine.Registry, config Config, generate func(defs *content.Def
 	if h.Body, err = world.Component[Body](r.World(), "body"); err != nil {
 		return Handles{}, err
 	}
-	if h.Steer, err = world.Component[Steer](r.World(), "steer"); err != nil {
+	if h.Solid, err = world.Component[Solid](r.World(), "solid"); err != nil {
 		return Handles{}, err
 	}
-	if h.Facing, err = world.Component[shapes.Facing](r.World(), "facing"); err != nil {
+	if h.BodyPart, err = world.Component[BodyPart](r.World(), "body_part"); err != nil {
+		return Handles{}, err
+	}
+	if h.Heading, err = world.Component[Heading](r.World(), "heading"); err != nil {
+		return Handles{}, err
+	}
+	if h.Speed, err = world.Component[Speed](r.World(), "speed"); err != nil {
+		return Handles{}, err
+	}
+	if h.Facing, err = world.Component[geometry.Facing](r.World(), "facing"); err != nil {
 		return Handles{}, err
 	}
 	if h.Hitbox, err = world.Component[Hitbox](r.World(), "hitbox"); err != nil {
@@ -198,23 +222,25 @@ func Register(r *engine.Registry, config Config, generate func(defs *content.Def
 	if _, err := content.Register[Terrain](r.Content(), "terrain"); err != nil {
 		return Handles{}, err
 	}
-	motion := func(environment *rules.Environment, _ *rand.Rand) {
-		if sp, ok := From(environment.Space); ok {
+	motion := func(environment *rules.Environment, _ *rand.Rand) error {
+		if sp, ok := From(environment.Modules); ok {
 			sp.motion(environment.World)
 		}
+		return nil
 	}
 	if err := rules.System(r.Rules(), "hexspace.motion", actions.Begin, nil, motion); err != nil {
 		return Handles{}, err
 	}
-	reindex := func(environment *rules.Environment, _ *rand.Rand) {
-		if sp, ok := From(environment.Space); ok {
+	reindex := func(environment *rules.Environment, _ *rand.Rand) error {
+		if sp, ok := From(environment.Modules); ok {
 			sp.reindex(environment.World)
 		}
+		return nil
 	}
 	if err := rules.System(r.Rules(), "hexspace.index", actions.Begin, nil, reindex); err != nil {
 		return Handles{}, err
 	}
-	if err := space.Use(r.Space(), func() core.Space { return newSpace(h, generate) }); err != nil {
+	if err := module.Register(r.Modules(), "hexspace", func() *Space { return newSpace(h, generate) }); err != nil {
 		return Handles{}, err
 	}
 	return h, nil
@@ -223,23 +249,42 @@ func Register(r *engine.Registry, config Config, generate func(defs *content.Def
 func newSpace(h Handles, generate func(defs *content.Definitions, layer, cq, cr int32, cells []core.Reference[Terrain])) *Space {
 	n := int(h.config.ChunkSize)
 	sp := &Space{Handles: h, g: newGeom(h.config), generate: generate, scratch: make([]core.Reference[Terrain], n*n)}
-	sp.index.g = &sp.g
-	sp.solids.index.g = &sp.g
+	pc := h.config.Physics
+	var err1, err2, err3 error
+	sp.index, err1 = broadphase.NewIndex(pc.BucketSize, float64(h.config.LayerSpacing), pc.Capacity.Bodies, pc.Capacity.Results)
+	sp.bodies, err2 = physics.NewWorld(pc, terrain{sp})
+	sp.hexagon, err3 = sp.g.hexagon()
+	sp.failure = errors.Join(err1, err2, err3)
+	sp.entities = make([]core.Entity, 0, pc.Capacity.Bodies)
+	sp.found = make([]int32, 0, pc.Capacity.Results)
 	sp.reset()
 	return sp
 }
 
-// From returns the space host's hexspace instance; false if its space is not one.
-func From(h *space.Host) (*Space, bool) {
-	return space.As[*Space](h)
+// From returns the engine's hexspace instance from its modules; false if hexspace is not registered.
+func From(h *module.Host) (*Space, bool) {
+	return module.Find[*Space](h)
 }
 
-// Bind keeps the world and the content, reads the terrain definitions and regenerates the chunks a restored snapshot had loaded, so placement and terrain queries work from the end of Load or Resume (space.Binder).
-func (sp *Space) Bind(b space.Binding) error {
+// Configuration returns the Config as JSON, physics buffer capacities left out since they change no result, so Resume refuses a save made under another layout or physics (module.Configured).
+func (sp *Space) Configuration() ([]byte, error) {
+	config := sp.config
+	config.Physics.Capacity = physics.Capacity{}
+	return json.Marshal(config)
+}
+
+// Bind keeps the world and the content, adopts the entities a restored snapshot held, reads the terrain definitions and regenerates the chunks a restored snapshot had loaded, so placement and terrain queries work from the end of Load or Resume (module.Binder).
+func (sp *Space) Bind(b module.Binding) error {
 	if b.World == nil || b.Content == nil {
 		return errors.New("hexspace: Bind needs the world and the content")
 	}
+	if sp.failure != nil {
+		return fmt.Errorf("hexspace: building the physics: %w", sp.failure)
+	}
 	sp.world, sp.content = b.World, b.Content
+	for i, e := range sp.entities {
+		sp.entities[i] = b.World.Adopt(e) // Restore decoded them with no world
+	}
 	sp.refreshFlags()
 	for _, k := range sp.restored {
 		sp.generateChunk(k)
@@ -252,7 +297,7 @@ func (sp *Space) reset() {
 	sp.world, sp.content = nil, nil
 	sp.chunks = map[ChunkCoordinate][]uint16{}
 	sp.restored = nil
-	sp.last = nil
+	sp.recent = [64]chunkSlot{}
 	sp.palette = append(sp.palette[:0], core.Reference[Terrain]{})
 	sp.flags = append(sp.flags[:0], 0)
 }
@@ -281,17 +326,23 @@ func (sp *Space) refreshFlags() {
 	}
 }
 
+type chunkSlot struct {
+	key   ChunkCoordinate
+	cells []uint16
+}
+
 // cell returns the chunk holding (q, r) on a layer, generating it if needed, and the cell's index in it.
 func (sp *Space) cell(q, r, layer int32) ([]uint16, int) {
 	n := sp.g.n
 	key := ChunkCoordinate{Layer: layer, CQ: floorDiv(q, n), CR: floorDiv(r, n)}
-	c := sp.last
-	if c == nil || key != sp.lastKey {
+	slot := &sp.recent[(uint32(key.CQ)*0x9E3779B1^uint32(key.CR)*0x85EBCA77^uint32(key.Layer)*0xC2B2AE3D)>>26]
+	c := slot.cells
+	if c == nil || key != slot.key {
 		c = sp.chunks[key]
 		if c == nil {
 			c = sp.generateChunk(key)
 		}
-		sp.last, sp.lastKey = c, key
+		slot.cells, slot.key = c, key
 	}
 	nn := int(n)
 	return c, (int(r)-int(key.CR)*nn)*nn + int(q) - int(key.CQ)*nn
@@ -341,7 +392,7 @@ func (sp *Space) paletteIndex(ref core.Reference[Terrain]) uint16 {
 
 func (sp *Space) solid(q, r, layer int32) bool { return sp.flagsAt(q, r, layer)&flagSolid != 0 }
 
-// TerrainAt returns the terrain of axial cell (q, r) on a layer if its chunk is loaded, else the zero Ref (open ground); a pure read for viewers and tools that never loads a chunk, and is not counted in SpaceQueries.
+// TerrainAt returns the terrain of axial cell (q, r) on a layer if its chunk is loaded, else the zero Ref (open ground); a pure read for viewers and tools that never loads a chunk, and is not counted as a query.
 func (sp *Space) TerrainAt(q, r, layer int32) core.Reference[Terrain] {
 	n := sp.g.n
 	key := ChunkCoordinate{Layer: layer, CQ: floorDiv(q, n), CR: floorDiv(r, n)}
@@ -353,7 +404,7 @@ func (sp *Space) TerrainAt(q, r, layer int32) core.Reference[Terrain] {
 	return sp.palette[c[(int(r)-int(key.CR)*nn)*nn+int(q)-int(key.CQ)*nn]]
 }
 
-// GenerateTerrainAt returns the terrain of axial cell (q, r) on a layer, generating its chunk if needed; for simulation code only, since loading a chunk changes Hash. Not counted in SpaceQueries.
+// GenerateTerrainAt returns the terrain of axial cell (q, r) on a layer, generating its chunk if needed; for simulation code only, since loading a chunk changes Hash. Not counted as a query.
 func (sp *Space) GenerateTerrainAt(q, r, layer int32) core.Reference[Terrain] {
 	c, i := sp.cell(q, r, layer)
 	return sp.palette[c[i]]
@@ -375,14 +426,14 @@ func (sp *Space) LoadedChunks(buf []ChunkCoordinate) []ChunkCoordinate {
 func (sp *Space) CellCenter(q, r int32) (x, y float32) { return sp.g.center(q, r) }
 
 // Center returns the point a cell is centred on, with Z its layer.
-func (sp *Space) Center(c core.Cell) core.Point {
+func (sp *Space) Center(c Cell) geometry.Point {
 	q, r, l := unpack(c)
 	x, y := sp.g.center(q, r)
-	return core.Point{X: x, Y: y, Z: float32(l)}
+	return geometry.Point{X: x, Y: y, Z: float32(l)}
 }
 
-// Cell packs axial cell (q, r) on a layer into an core.Cell, or returns an error if a coordinate is outside MinCoordinate..MaxCoordinate or MinLayer..MaxLayer.
-func Cell(q, r, layer int32) (core.Cell, error) {
+// MakeCell packs axial cell (q, r) on a layer into a Cell, or returns an error if a coordinate is outside MinCoordinate..MaxCoordinate or MinLayer..MaxLayer.
+func MakeCell(q, r, layer int32) (Cell, error) {
 	if q < MinCoordinate || q > MaxCoordinate || r < MinCoordinate || r > MaxCoordinate || layer < MinLayer || layer > MaxLayer {
 		return 0, fmt.Errorf("hexspace: cell (%d, %d) on layer %d is outside the packable range", q, r, layer)
 	}
@@ -390,51 +441,53 @@ func Cell(q, r, layer int32) (core.Cell, error) {
 }
 
 // Coordinates unpacks a cell made by this package into its axial coordinates and layer.
-func Coordinates(c core.Cell) (q, r, layer int32) { return unpack(c) }
+func Coordinates(c Cell) (q, r, layer int32) { return unpack(c) }
 
-// Place sets the position of an entity being spawned, adding Position if it has none, so it is there by the end of the spawning commit; Z is rounded to a layer. It does nothing before Bind, which the engine always calls first.
-func (sp *Space) Place(e core.Entity, p core.Point) {
+// Place queues setting the position of an entity, adding Position if it has none; called right after Spawn, the entity has it by the end of the spawning commit. Z is rounded to a layer. The engine places nothing itself: a template's BodyPart children take their anchor's position in the next motion pass, and any other child must be placed by the game. It does nothing before Bind.
+func (sp *Space) Place(e core.Entity, p geometry.Point) {
 	if sp.world == nil {
 		return
 	}
 	p.Z = float32(layerOf(p.Z))
-	if pos := sp.Position.Get(sp.world, e); pos != nil {
-		pos.p = p
-		return
-	}
-	_ = sp.Position.Add(sp.world, e, Position{p: p}) // only fails on a core table
+	_ = sp.Position.Add(sp.world, e, Position{p: p}) // only fails on a core table or a foreign handle
 }
 
-// SpaceQueries returns how many Near, CellAt, Neighbors, Distance and Visible calls the space has answered.
-func (sp *Space) SpaceQueries() uint64 { return sp.queries }
+// Counters reports "queries", how many Near, CellAt, Neighbors, Distance and Visible calls the space has answered (module.Counter).
+func (sp *Space) Counters(buf []module.Count) []module.Count {
+	return append(buf, module.Count{Name: "queries", Total: sp.queries})
+}
 
 // At returns an entity's current Position; false if it has none or the space is not bound yet.
-func (sp *Space) At(e core.Entity) (core.Point, bool) {
+func (sp *Space) At(e core.Entity) (geometry.Point, bool) {
 	if sp.world == nil {
-		return core.Point{}, false
+		return geometry.Point{}, false
 	}
 	p := sp.Position.Get(sp.world, e)
 	if p == nil {
-		return core.Point{}, false
+		return geometry.Point{}, false
 	}
 	return p.p, true
 }
 
 // Near appends the entities whose indexed position is within radius of p, in index order: the order the last index pass met them, which Snapshot keeps.
-func (sp *Space) Near(p core.Point, radius float32, buf []core.Entity) []core.Entity {
+func (sp *Space) Near(p geometry.Point, radius float32, buf []core.Entity) []core.Entity {
 	sp.queries++
-	return sp.index.near(p, radius, buf)
+	sp.found = sp.index.Near(p, radius, sp.found[:0])
+	for _, i := range sp.found {
+		buf = append(buf, sp.entities[i])
+	}
+	return buf
 }
 
 // CellAt returns the cell containing p.
-func (sp *Space) CellAt(p core.Point) core.Cell {
+func (sp *Space) CellAt(p geometry.Point) Cell {
 	sp.queries++
 	q, r := sp.g.cellOf(p.X, p.Y)
 	return pack(q, r, layerOf(p.Z))
 }
 
 // Neighbors appends the moves from c: the six adjacent open cells on its layer, and the open cells above and below if c connects layers.
-func (sp *Space) Neighbors(c core.Cell, buf []core.Step) []core.Step {
+func (sp *Space) Neighbors(c Cell, buf []Step) []Step {
 	sp.queries++
 	q, r, l := unpack(c)
 	f := sp.flagsAt(q, r, l)
@@ -443,13 +496,13 @@ func (sp *Space) Neighbors(c core.Cell, buf []core.Step) []core.Step {
 	}
 	for _, d := range directions {
 		if !sp.solid(q+d[0], r+d[1], l) {
-			buf = append(buf, core.Step{To: pack(q+d[0], r+d[1], l), Cost: sp.config.CellSize})
+			buf = append(buf, Step{To: pack(q+d[0], r+d[1], l), Cost: sp.config.CellSize})
 		}
 	}
 	if f&flagConnects != 0 {
 		for _, dl := range [2]int32{-1, 1} {
 			if !sp.solid(q, r, l+dl) {
-				buf = append(buf, core.Step{To: pack(q, r, l+dl), Cost: sp.config.LayerSpacing})
+				buf = append(buf, Step{To: pack(q, r, l+dl), Cost: sp.config.LayerSpacing})
 			}
 		}
 	}
@@ -457,109 +510,38 @@ func (sp *Space) Neighbors(c core.Cell, buf []core.Step) []core.Step {
 }
 
 // Distance returns the distance in metres between two points, counting layers LayerSpacing apart.
-func (sp *Space) Distance(a, b core.Point) float32 {
+func (sp *Space) Distance(a, b geometry.Point) float32 {
 	sp.queries++
-	return sp.g.distance(a, b)
+	return sp.index.Distance(a, b)
 }
 
-// Visible reports whether from and to are on one layer with no solid cell strictly between their cells.
-func (sp *Space) Visible(from, to core.Point) bool {
+// Visible reports whether from and to are on one layer with no solid cell between them: the segment passes through the inside of no solid cell other than those holding its ends (grazing a cell's edge or corner does not block), up to the physics MaxDistance, beyond which nothing is visible.
+func (sp *Space) Visible(from, to geometry.Point) bool {
 	sp.queries++
 	l := layerOf(from.Z)
 	if l != layerOf(to.Z) {
 		return false
 	}
-	fq, fr := sp.g.cellOf(from.X, from.Y)
-	tq, tr := sp.g.cellOf(to.X, to.Y)
-	n := 2 * hexDistance(tq-fq, tr-fr)
-	for i := int32(1); i < n; i++ {
-		t := float32(i) / float32(n)
-		q, r := sp.g.cellOf(from.X+(to.X-from.X)*t, from.Y+(to.Y-from.Y)*t)
-		if (q == fq && r == fr) || (q == tq && r == tr) {
-			continue
-		}
-		if sp.solid(q, r, l) {
-			return false
-		}
-	}
-	return true
-}
-
-func (sp *Space) blocked(x, y float32, layer int32, radius float32) bool {
-	g := &sp.g
-	q, r := g.cellOf(x, y)
-	reach := float64(radius) + g.circum
-	k := int32((reach+g.circum)/g.rowStep) + 1
-	for dq := -k; dq <= k; dq++ {
-		for dr := max(-k, -dq-k); dr <= min(k, -dq+k); dr++ {
-			cx, cy := g.center(q+dq, r+dr)
-			ox, oy := float64(x-cx), float64(y-cy)
-			if ox*ox+oy*oy > reach*reach || !sp.solid(q+dq, r+dr, layer) {
-				continue
-			}
-			if g.sdf(ox, oy) < float64(radius) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// advance returns where st takes a body at pos this tick; false if it stands still.
-func (sp *Space) advance(pos *core.Point, st *Steer) (float32, float32, bool) {
-	if st.Speed <= 0 || (st.X == 0 && st.Y == 0) {
-		return 0, 0, false
-	}
-	step := st.Speed / sp.config.TicksPerSecond / float32(hypot(st.X, st.Y))
-	return pos.X + st.X*step, pos.Y + st.Y*step, true
-}
-
-func (sp *Space) motion(s *world.World) {
-	sp.refreshFlags()
-	for _, row := range world.Query3(s, sp.Position, sp.Body, sp.Steer) {
-		if row.B.solid {
-			continue // moved below, one at a time in index order
-		}
-		pos := &row.A.p
-		nx, ny, ok := sp.advance(pos, row.C)
-		if ok && !sp.blocked(nx, ny, layerOf(pos.Z), row.B.radius) {
-			pos.X, pos.Y = nx, ny
-		}
-	}
-	sp.moveSolids(s)
-	for e, pos := range world.Query1(s, sp.Position) {
-		if sp.Body.Has(s, e) {
-			continue // a part with a Body moves itself
-		}
-		o, at, ok := sp.anchor(s, e)
-		if !ok {
-			continue
-		}
-		if hb := sp.Hitbox.Get(s, e); hb != nil {
-			ox, oy := sp.facing(s, o).Rotate(hb.X, hb.Y)
-			at.X, at.Y = at.X+ox, at.Y+oy
-		}
-		pos.p = at
-	}
+	return sp.bodies.Visible(l, from.Planar(), to.Planar(), layerTerrain)
 }
 
 // facing returns e's Facing, or the zero Facing (+X) if it has none.
-func (sp *Space) facing(s *world.World, e core.Entity) shapes.Facing {
+func (sp *Space) facing(s *world.World, e core.Entity) geometry.Facing {
 	if f := sp.Facing.Get(s, e); f != nil {
 		return *f
 	}
-	return shapes.Facing{}
+	return geometry.Facing{}
 }
 
 // anchor returns the owner a bodiless part follows and its position: the first owner up e's resource_of chain that has a Body, else the topmost owner with a Position; false if no owner has a position or the chain loops.
-func (sp *Space) anchor(s *world.World, e core.Entity) (core.Entity, core.Point, bool) {
-	var at core.Point
+func (sp *Space) anchor(s *world.World, e core.Entity) (core.Entity, geometry.Point, bool) {
+	var at geometry.Point
 	var owner core.Entity
 	found := false
 	mark, lap, steps := e, 1, 0 // Brent's cycle check: mark jumps ahead at doubling lap lengths
 	for o := s.ResourceOf.Target(s, e); !o.IsZero(); o = s.ResourceOf.Target(s, o) {
 		if o == mark {
-			return core.Entity{}, core.Point{}, false
+			return core.Entity{}, geometry.Point{}, false
 		}
 		if p := sp.Position.Get(s, o); p != nil {
 			at, owner, found = p.p, o, true
@@ -575,35 +557,52 @@ func (sp *Space) anchor(s *world.World, e core.Entity) (core.Entity, core.Point,
 }
 
 func (sp *Space) reindex(s *world.World) {
-	ix := &sp.index
-	ix.entities, ix.points = ix.entities[:0], ix.points[:0]
+	sp.index.Reset()
+	sp.entities = sp.entities[:0]
 	for e, p := range world.Query1(s, sp.Position) {
-		ix.entities = append(ix.entities, e)
-		ix.points = append(ix.points, p.p)
+		sp.index.Add(p.p)
+		sp.entities = append(sp.entities, e)
 	}
-	ix.build()
+	sp.index.Build()
 	sp.extent = 0
 	for e, hb := range world.Query1(s, sp.Hitbox) {
 		sp.extent = max(sp.extent, hb.part(e).Extent())
 	}
 }
 
-// Parts appends e's parts if e has a Body (shapes.PartSource): its own Hitbox first, then each of its direct resources that has a Hitbox and no Body, in resources order; it also returns e's Facing, the zero Facing (+X) if it has none. A body with no Hitbox anywhere has no parts.
-func (sp *Space) Parts(e core.Entity, buf []shapes.Part) ([]shapes.Part, shapes.Facing) {
+// indexed returns e's entry if the last index pass put it at p; -1 if not.
+func (sp *Space) indexed(e core.Entity, p geometry.Point) int32 {
+	sp.found = sp.index.Bucket(p, sp.found[:0])
+	for _, i := range sp.found {
+		if sp.entities[i] == e {
+			return i
+		}
+	}
+	return -1
+}
+
+// Parts appends e's parts if e has a Body (shapes.PartSource): its own Hitbox first, then each of its direct resources that has a BodyPart marker, a Hitbox and no Body, in resources order; it also returns e's Facing, the zero Facing (+X) if it has none. A body with no Hitbox anywhere has no parts.
+func (sp *Space) Parts(e core.Entity, buf []shapes.Part) ([]shapes.Part, geometry.Facing) {
 	s := sp.world
 	if s == nil || !sp.Body.Has(s, e) {
-		return buf, shapes.Facing{}
+		return buf, geometry.Facing{}
 	}
 	if hb := sp.Hitbox.Get(s, e); hb != nil {
 		buf = append(buf, hb.part(e))
 	}
 	for r := range s.Resources(e) {
-		if hb := sp.Hitbox.Get(s, r); hb != nil && !sp.Body.Has(s, r) {
+		if hb := sp.Hitbox.Get(s, r); hb != nil && sp.BodyPart.Has(s, r) && !sp.Body.Has(s, r) {
 			buf = append(buf, hb.part(r))
 		}
 	}
 	return buf, sp.facing(s, e)
 }
+
+// The space answers shapes queries and supplies their parts.
+var (
+	_ shapes.Space      = (*Space)(nil)
+	_ shapes.PartSource = (*Space)(nil)
+)
 
 // Extent returns the largest shapes.Part.Extent of any Hitbox as of the last index pass, which bounds how far a body's parts reach from its centre (shapes.PartSource).
 func (sp *Space) Extent() float32 { return sp.extent }
@@ -617,9 +616,9 @@ type snapshot struct {
 // Snapshot returns the spatial index as of its last pass and which chunks are loaded, for Save; positions themselves are saved by the engine.
 func (sp *Space) Snapshot() ([]byte, error) {
 	var snap snapshot
-	for i, e := range sp.index.entities {
-		if !e.IsZero() {
-			snap.Index = append(snap.Index, placement{E: e, P: sp.index.points[i]})
+	for i, e := range sp.entities {
+		if sp.index.Alive(int32(i)) {
+			snap.Index = append(snap.Index, placement{E: e, P: sp.index.Point(int32(i))})
 		}
 	}
 	snap.Chunks = sp.LoadedChunks(nil)
@@ -634,29 +633,32 @@ func (sp *Space) Restore(data []byte) error {
 		return fmt.Errorf("hexspace: restoring: %w", err)
 	}
 	sp.reset()
-	ix := &sp.index
-	ix.entities, ix.points = ix.entities[:0], ix.points[:0]
+	sp.index.Reset()
+	sp.entities = sp.entities[:0]
 	for _, pl := range snap.Index {
-		ix.entities = append(ix.entities, pl.E)
-		ix.points = append(ix.points, pl.P)
+		sp.index.Add(pl.P)
+		sp.entities = append(sp.entities, pl.E)
 	}
-	ix.build()
+	sp.index.Build()
 	sp.extent = snap.Extent
 	sp.restored = snap.Chunks
 	return nil
 }
 
-// Forget drops a despawned entity from the spatial index, so Near stops finding it at once (core.Forgetter); it assumes e's components are still readable, as the engine calls it before removing them.
-func (sp *Space) Forget(e core.Entity) {
+// Despawn drops a despawned entity from the spatial index, so Near stops finding it at once (module.Despawner); the engine calls it while e's components are still readable.
+func (sp *Space) Despawn(e core.Entity) {
 	if sp.world == nil {
 		return
 	}
 	if p := sp.Position.Get(sp.world, e); p != nil {
-		sp.index.forget(e, p.p)
+		if i := sp.indexed(e, p.p); i >= 0 {
+			sp.index.Forget(i)
+			sp.entities[i] = core.Entity{}
+		}
 	}
 }
 
-// Hash returns a hash of the loaded chunks' terrain, by definition name, of the spatial index in order and of the hitbox extent (core.Hasher); viewer reads never change it, and entities are hashed by String, which is debug-grade.
+// Hash returns a hash of the loaded chunks' terrain, by definition name, of the indexed entities in order, then the physics index's points, and of the hitbox extent (module.Hasher), which the engine adds to its state hash; viewer reads never change it.
 func (sp *Space) Hash() uint64 {
 	keys := sp.LoadedChunks(nil)
 	names := make([]uint64, len(sp.palette))
@@ -672,15 +674,12 @@ func (sp *Space) Hash() uint64 {
 			h = hashUint(h, names[t])
 		}
 	}
-	for i, e := range sp.index.entities {
-		if e.IsZero() {
-			continue
+	for i, e := range sp.entities {
+		if sp.index.Alive(int32(i)) {
+			h = hashString(h, e.String())
 		}
-		p := sp.index.points[i]
-		h = hashString(h, e.String())
-		h = hashUint(h, uint64(math.Float32bits(p.X))|uint64(math.Float32bits(p.Y))<<32)
-		h = hashUint(h, uint64(math.Float32bits(p.Z)))
 	}
+	h = sp.index.Hash(h)
 	return hashUint(h, uint64(math.Float32bits(sp.extent)))
 }
 

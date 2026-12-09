@@ -27,7 +27,7 @@ func measure(b *testing.B, s *engine.Engine, minTicks int, after func(time.Durat
 			b.StopTimer()
 		}
 		t0 := stressNow()
-		err := s.Step(core.Input{})
+		err := s.Step()
 		all[i] = time.Duration(stressNow() - t0)
 		if err != nil {
 			b.Fatalf("tick %d: %v", s.Tick()-1, err)
@@ -123,7 +123,10 @@ func BenchmarkHerd(b *testing.B) {
 					return buf
 				},
 				extra: func(r *engine.Registry, _ *stressScene) error {
-					return rules.Effect(r.Rules(), "herd_end", func(*rules.Context, struct{}) { ends++ })
+					return rules.Effect(r.Rules(), "herd_end", func(*rules.Context, struct{}) error {
+						ends++
+						return nil
+					})
 				},
 			})
 			stepN(b, s, stressWarmup)
@@ -152,10 +155,13 @@ func BenchmarkMassDespawn(b *testing.B) {
 			var spawnErr error
 			var gone []stressPosition
 			s, _ := newStressScene(b, 1, stressConfig{agents: n, extra: func(r *engine.Registry, st *stressScene) error {
-				if err := rules.On(r.Rules(), r.Actions().Interrupted, func(*rules.Context, actions.Interrupted) { interrupts++ }, 0); err != nil {
+				if err := rules.On(r.Rules(), r.Actions().Interrupted, func(*rules.Context, actions.Interrupted) error {
+					interrupts++
+					return nil
+				}, 0); err != nil {
 					return err
 				}
-				return rules.System(r.Rules(), "churn", actions.Advance, nil, func(environment *rules.Environment, _ *rand.Rand) {
+				return rules.System(r.Rules(), "churn", actions.Advance, nil, func(environment *rules.Environment, _ *rand.Rand) error {
 					switch environment.Clock.Ticks % churnPeriod {
 					case 0:
 						kept := st.agents[:0]
@@ -175,13 +181,14 @@ func BenchmarkMassDespawn(b *testing.B) {
 							e, err := st.spawn(environment, p)
 							if err != nil {
 								spawnErr = err
-								return
+								return nil
 							}
 							st.agents = append(st.agents, e)
 						}
 						gone = gone[:0]
 						churn = 2
 					}
+					return nil
 				})
 			}})
 			stepN(b, s, stressWarmup)
@@ -264,7 +271,7 @@ func (p *planner) policy(st *stressScene, c *rules.Context, buf []actions.Intent
 	return buf
 }
 
-func (p *planner) run(environment *rules.Environment, _ *rand.Rand) {
+func (p *planner) run(environment *rules.Environment, _ *rand.Rand) error {
 	budget := p.limit
 	for p.head < len(p.queue) {
 		ps := p.plans[p.queue[p.head]]
@@ -291,6 +298,7 @@ func (p *planner) run(environment *rules.Environment, _ *rand.Rand) {
 		p.queue = p.queue[:copy(p.queue, p.queue[p.head:])]
 		p.head = 0
 	}
+	return nil
 }
 
 // BenchmarkHeavyPolicy makes each decision queue a plan of planUnits work units, served under a per-tick work-unit cap.

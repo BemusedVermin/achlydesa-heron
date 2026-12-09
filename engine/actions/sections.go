@@ -10,6 +10,7 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/privilege"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/scheduling"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/snapshot"
+	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
 
 func (a *Actions) definition(ref core.Reference[ActionDefinition]) *ActionDefinition {
@@ -33,7 +34,7 @@ type savedAction struct {
 
 // Save puts the running actions, the free slots, the timing wheel and the every list in a save.
 func (a *Actions) Save(w *snapshot.Writer) error {
-	codec := snapshot.Codec{Names: a.dependencies.Content}
+	codec := a.dependencies.WorldController.Codec()
 	var actions []savedAction
 	for i := range a.instances {
 		in := &a.instances[i]
@@ -71,7 +72,7 @@ func (a *Actions) Save(w *snapshot.Writer) error {
 
 // Restore loads what Save put.
 func (a *Actions) Restore(r *snapshot.Reader) error {
-	codec := snapshot.Codec{Names: a.dependencies.Content}
+	codec := a.dependencies.WorldController.Codec()
 	var actions []savedAction
 	var wheel [][][2]uint32
 	var every []uint32
@@ -80,10 +81,17 @@ func (a *Actions) Restore(r *snapshot.Reader) error {
 			return err
 		}
 	}
+	limits := a.dependencies.Limits
+	for e, r := range world.Query1(a.dependencies.World, a.Running) {
+		if len(r.actions) != limits.RunningActions {
+			return fmt.Errorf("engine: agent %v in the save runs up to %d actions, but Limits.RunningActions is %d", e, len(r.actions), limits.RunningActions)
+		}
+	}
 	a.instances = make([]instance, len(actions))
 	for i, sa := range actions {
 		in := &a.instances[i]
 		in.live, in.inEvery, in.gen = sa.Live, sa.InEvery, sa.Gen
+		in.world = make([]core.Entity, limits.WorldClaims)
 		if !sa.Live {
 			continue
 		}
@@ -101,8 +109,11 @@ func (a *Actions) Restore(r *snapshot.Reader) error {
 			return err
 		}
 		in.agent, in.phase, in.start, in.end, in.own = sa.Agent, sa.Phase, sa.Start, sa.End, sa.Own
+		if len(sa.World) > limits.WorldClaims {
+			return fmt.Errorf("engine: running action %q holds %d world resources, but Limits.WorldClaims is %d", sa.Action, len(sa.World), limits.WorldClaims)
+		}
 		in.nworld = uint8(len(sa.World))
-		copy(in.world[:], sa.World)
+		copy(in.world, sa.World)
 		in.marks = append(in.marks, sa.Marks...)
 		a.addTargeting(uint32(i))
 	}

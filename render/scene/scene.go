@@ -10,27 +10,32 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
-// Sprite is one thing the viewer draws at a point in the world: a filled circle of Radius metres, a filled rectangle if HalfW and HalfH are set, or Image if set. Sprites with a zero Entity are drawn but never picked.
+// Vector is a point or offset in the world's plane, in world units, which the game chooses.
+type Vector struct{ X, Y float32 }
+
+// Sprite is one thing the viewer draws at a point in the world: a filled circle of Radius world units, a filled rectangle if HalfW and HalfH are set, or Image if set. Sprites with a zero Entity are drawn but never picked.
 type Sprite struct {
 	Entity core.Entity
-	At     core.Point
+	At     Vector
 	Radius float32
-	// HalfW and HalfH, if both > 0, make the sprite a rectangle 2*HalfW by 2*HalfH metres centred on At, for its fill, its Image and picking; otherwise it is a circle of Radius.
+	// HalfW and HalfH, if both > 0, make the sprite a rectangle 2*HalfW by 2*HalfH world units centred on At, for its fill, its Image and picking; otherwise it is a circle of Radius.
 	HalfW, HalfH float32
 	Color        color.RGBA
-	// Image, if set, replaces the fill: its Src rectangle (empty means the whole image) is drawn centred on At, stretched over the rectangle if HalfW and HalfH are set, else scaled uniformly so its width spans 2*Radius metres.
+	// Image, if set, replaces the fill: its Src rectangle (empty means the whole image) is drawn centred on At, stretched over the rectangle if HalfW and HalfH are set, else scaled uniformly so its width spans 2*Radius world units.
 	Image *ebiten.Image
 	Src   image.Rectangle
+	// MirrorHorizontal and MirrorVertical flip Image left-right and top-bottom about its own centre axes, before Angle rotates it; the quad, pick area and outline are unchanged. They have no visible effect on a plain circle or rectangle fill, which is symmetric, and on a circle sprite they flip only its Image.
+	MirrorHorizontal, MirrorVertical bool
 	// Angle rotates the rectangle's fill, pick area and outline, and the Image, about At by this many radians from +X towards +Y (clockwise on screen); zero is unrotated. A circle's fill and pick area are unaffected.
 	Angle float32
 	// Tint multiplies Image's colours, premultiplied; the zero value means no tint (a fully transparent sprite is better not yielded).
 	Tint color.RGBA
 }
 
-// Scene is the game's side of the viewer: it maps device input, reads each tick's presentation feed and says what to draw.
-type Scene interface {
-	// Input appends the abstract input for the next tick to buf and returns it, keeping what buf already holds (input queued while Viewer.Paused, or beyond core.MaxInputActions a tick); cam and the w by h screen size let it turn the cursor into a world point with cam.ToWorld. It is called every update, paused or not.
-	Input(s *engine.Engine, cam Camera, w, h int, buf []core.InputAction) []core.InputAction
+// Scene is the game's side of the viewer: it maps device input to input events of type I, reads each tick's presentation feed and says what to draw.
+type Scene[I any] interface {
+	// Input appends the input events for the next ticks to buf and returns it, keeping what buf already holds (input queued while Viewer.Paused, or beyond what one tick takes); cam and the w by h screen size let it turn the cursor into a world point with cam.ToWorld. It is called every update, paused or not.
+	Input(s *engine.Engine, cam Camera, w, h int, buf []I) []I
 	// Stepped is called after every Step, failed or not, so the game can drain that tick's presentation feed.
 	Stepped(s *engine.Engine)
 	// Sprites appends what to draw this frame to buf and returns it.
@@ -53,14 +58,14 @@ type Painter interface {
 	AppendOverlay(b []byte) []byte
 }
 
-// Camera maps world X and Y to screen pixels: the world point at the centre of the screen and the scale in pixels per metre.
+// Camera maps world X and Y to screen pixels: the world point at the centre of the screen and the scale in pixels per world unit.
 type Camera struct {
 	X, Y  float32
 	Scale float32
 }
 
 // ToScreen returns the pixel on a w by h screen where world point p is drawn.
-func (c Camera) ToScreen(p core.Point, w, h int) (x, y float32) {
+func (c Camera) ToScreen(p Vector, w, h int) (x, y float32) {
 	return float32(w)/2 + (p.X-c.X)*c.Scale, float32(h)/2 + (p.Y-c.Y)*c.Scale
 }
 

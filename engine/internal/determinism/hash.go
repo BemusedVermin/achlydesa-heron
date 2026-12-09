@@ -6,7 +6,11 @@ import (
 	"hash/fnv"
 	"math"
 	"reflect"
+
+	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 )
+
+var entityType = reflect.TypeFor[core.Entity]()
 
 // Hasher accumulates a 64-bit FNV-1a hash.
 type Hasher struct {
@@ -57,6 +61,10 @@ func (h *Hasher) value(v reflect.Value, depth int) {
 			h.value(v.Index(i), depth+1)
 		}
 	case reflect.Struct:
+		if v.Type() == entityType {
+			h.value(v.Field(0), depth+1) // the ID and generation, never the world, which differs between engines
+			return
+		}
 		for i := range v.NumField() {
 			h.value(v.Field(i), depth+1)
 		}

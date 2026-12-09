@@ -7,7 +7,9 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/BemusedVermin/achlydesa-heron/engine/internal/identity"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/privilege"
+	"github.com/BemusedVermin/achlydesa-heron/engine/internal/sealing"
 	"github.com/BemusedVermin/achlydesa-heron/engine/internal/snapshot"
 )
 
@@ -35,8 +37,10 @@ type TableInfo struct {
 
 // Schema is the component and relation types a game registers, shared by every World built from it; its zero value is ready to use.
 type Schema struct {
+	guard      *sealing.Guard
 	ready      bool
 	err        error
+	owner      uint32 // names this schema in the handles it issues
 	tables     []tableType
 	byName     map[string]uint16
 	reserved   []string
@@ -45,14 +49,18 @@ type Schema struct {
 	scoped     Table[Scoped]
 }
 
+// Guard sets the flag that closes the schema to registration, which the registry shares among its schemas.
+func (s *Schema) Guard(g *sealing.Guard) { s.guard = g }
+
 func (s *Schema) init() error {
 	if s.ready {
 		return s.err
 	}
 	s.ready = true
+	s.owner = identity.Next()
 	s.byName = map[string]uint16{}
 	id, err := addTable[ResourceOf](s, "resource_of", true, true)
-	s.resourceOf = Links[ResourceOf]{id: id}
+	s.resourceOf = Links[ResourceOf]{id: id, owner: s.owner}
 	s.err = err
 	return err
 }
@@ -64,9 +72,13 @@ func (s *Schema) ResourceOf() Links[ResourceOf] {
 }
 
 // Reserve forbids registering a table under any of these names, because they are keys with another meaning in data.
-func (s *Schema) Reserve(names ...string) {
+func (s *Schema) Reserve(names ...string) error {
 	s.init()
+	if err := s.guard.Check(); err != nil {
+		return err
+	}
 	s.reserved = append(s.reserved, names...)
+	return nil
 }
 
 // Len returns how many tables are registered.
@@ -85,6 +97,9 @@ func (s *Schema) Index(name string) (uint16, bool) {
 }
 
 func addTable[T any](s *Schema, name string, core, rel bool) (uint16, error) {
+	if err := s.guard.Check(); err != nil {
+		return 0, err
+	}
 	if _, dup := s.byName[name]; dup {
 		return 0, fmt.Errorf("engine: component or relation %q registered twice", name)
 	}
@@ -115,7 +130,7 @@ func Component[T any](s *Schema, name string) (Table[T], error) {
 	if err != nil {
 		return Table[T]{}, err
 	}
-	return Table[T]{id: id}, nil
+	return Table[T]{id: id, owner: s.owner}, nil
 }
 
 // CoreComponent registers a component only the registering subsystem writes, with Put and Delete on a Controller; game code reads it and cannot add or remove it, and templates cannot set it.
@@ -127,7 +142,7 @@ func CoreComponent[T any](_ privilege.Token, s *Schema, name string) (Table[T], 
 	if err != nil {
 		return Table[T]{}, err
 	}
-	return Table[T]{id: id, core: true}, nil
+	return Table[T]{id: id, core: true, owner: s.owner}, nil
 }
 
 // Relation registers a relation type, which must embed RelationMarker as its first field, and returns its handle.
@@ -143,5 +158,5 @@ func Relation[R any](s *Schema, name string) (Links[R], error) {
 	if err != nil {
 		return Links[R]{}, err
 	}
-	return Links[R]{id: id}, nil
+	return Links[R]{id: id, owner: s.owner}, nil
 }

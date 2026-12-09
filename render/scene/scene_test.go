@@ -20,13 +20,13 @@ func ent(t *testing.T, i int) core.Entity {
 func TestPick(t *testing.T) {
 	cam := Camera{X: 10, Y: 5, Scale: 20}
 	sprites := []Sprite{
-		{Entity: ent(t, 1), At: core.Point{X: 10, Y: 5}, Radius: 1},
-		{Entity: ent(t, 2), At: core.Point{X: 10.5, Y: 5}, Radius: 1},
-		{Entity: ent(t, 3), At: core.Point{X: 0, Y: 0}, Radius: 0.01},
-		{Entity: ent(t, 4), At: core.Point{X: 20, Y: 5}, Radius: 1},
-		{Entity: ent(t, 5), At: core.Point{X: 20, Y: 5}, Radius: 1},
-		{At: core.Point{X: 15, Y: 5}, Radius: 1},
-		{Entity: ent(t, 6), At: core.Point{X: 10, Y: 8}, HalfW: 2, HalfH: 0.5, Radius: 0.01},
+		{Entity: ent(t, 1), At: Vector{X: 10, Y: 5}, Radius: 1},
+		{Entity: ent(t, 2), At: Vector{X: 10.5, Y: 5}, Radius: 1},
+		{Entity: ent(t, 3), At: Vector{X: 0, Y: 0}, Radius: 0.01},
+		{Entity: ent(t, 4), At: Vector{X: 20, Y: 5}, Radius: 1},
+		{Entity: ent(t, 5), At: Vector{X: 20, Y: 5}, Radius: 1},
+		{At: Vector{X: 15, Y: 5}, Radius: 1},
+		{Entity: ent(t, 6), At: Vector{X: 10, Y: 8}, HalfW: 2, HalfH: 0.5, Radius: 0.01},
 	}
 	const w, h = 200, 100
 	cases := []struct {
@@ -74,7 +74,7 @@ func TestZoomKeepsCursorPoint(t *testing.T) {
 func TestPickRotatedRect(t *testing.T) {
 	cam := Camera{Scale: 10}
 	const w, h = 200, 200
-	// A 4 by 1 metre bar turned a quarter turn stands upright: 10 px wide, 40 px tall about (100, 100).
+	// A 4 by 1 unit bar turned a quarter turn stands upright: 10 px wide, 40 px tall about (100, 100).
 	sprites := []Sprite{{Entity: ent(t, 1), HalfW: 2, HalfH: 0.5, Angle: math.Pi / 2}}
 	if got := Pick(sprites, cam, 100, 100+18, w, h, 0); got != 0 {
 		t.Errorf("point along the turned bar not picked")

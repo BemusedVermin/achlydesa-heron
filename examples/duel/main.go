@@ -24,10 +24,10 @@ var files embed.FS
 // The example's game choices.
 const (
 	pairs       = 4   // duelling pairs, one row each
-	rowSpacing  = 1.5 // metres between pairs' rows
-	pairGap     = 1   // metres between the two walkers of a pair
+	rowSpacing  = 1.5 // world units between pairs' rows
+	pairGap     = 1   // world units between the two walkers of a pair
 	seed        = 1   // simulation seed
-	cameraScale = 80  // starting zoom, pixels per metre
+	cameraScale = 80  // starting zoom, pixels per world unit
 	windowW     = 960 // window width, pixels
 	windowH     = 600 // window height, pixels
 )
@@ -59,19 +59,21 @@ func run() error {
 	if !ok {
 		return errors.New("duel: no walker template")
 	}
+	flat := flatOf(sim.Modules)
 	for i := range pairs {
 		y := float32(i) * rowSpacing
-		if _, err := sim.Templates.Spawn(walker, core.Point{X: 0, Y: y}); err != nil {
-			return err
-		}
-		if _, err := sim.Templates.Spawn(walker, core.Point{X: pairGap, Y: y}); err != nil {
-			return err
+		for _, x := range [2]float32{0, pairGap} {
+			e, err := sim.Templates.Spawn(walker)
+			if err != nil {
+				return err
+			}
+			flat.Place(e, point{X: x, Y: y})
 		}
 	}
 
 	ebiten.SetWindowSize(windowW, windowH)
 	ebiten.SetWindowTitle("duel")
-	return ebiten.RunGame(&render.Viewer{
+	return ebiten.RunGame(&render.Viewer[struct{}]{
 		Sim:     sim,
 		Scene:   &duelScene{struck: map[core.Entity]uint64{}},
 		Camera:  scene.Camera{X: pairGap / 2, Y: float32(pairs-1) * rowSpacing / 2, Scale: cameraScale},

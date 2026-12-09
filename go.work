@@ -2,7 +2,10 @@ go 1.27.4
 
 use (
 	./engine
+	./examples/combat
+	./examples/duel
 	./examples/wander
+	./physics
 	./render
 	./std
 )
@@ -12,3 +15,5 @@ replace github.com/BemusedVermin/achlydesa-heron/engine v0.0.0 => ./engine
 replace github.com/BemusedVermin/achlydesa-heron/std v0.0.0 => ./std
 
 replace github.com/BemusedVermin/achlydesa-heron/render v0.0.0 => ./render
+
+replace github.com/BemusedVermin/achlydesa-heron/physics v0.0.0 => ./physics

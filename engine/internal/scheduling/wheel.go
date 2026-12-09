@@ -1,4 +1,4 @@
-// Package scheduling owns the scheduling structures of actions and input: a hashed timing wheel, an every-effects list and a ring of recent input.
+// Package scheduling owns the scheduling structures of actions: a hashed timing wheel and an every-effects list.
 package scheduling
 
 // Size is the number of buckets.

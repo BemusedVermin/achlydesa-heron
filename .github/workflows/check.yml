@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   core:
-    name: engine and std
+    name: engine, physics, std and the headless example
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,9 +19,11 @@ jobs:
           go-version-file: go.work
       - uses: extractions/setup-just@v2
       - name: gofmt
-        run: test -z "$(gofmt -l engine std render examples)"
+        run: test -z "$(gofmt -l engine physics std render examples)"
       - run: just check-engine
+      - run: just check-physics
       - run: just check-std
+      - run: just check-combat
 
   viewer:
     name: render and examples
@@ -39,6 +41,7 @@ jobs:
       - name: build and vet
         run: |
           cd render && go build ./... && go vet ./...
-          cd ../examples/wander && go build ./... && go vet ./...
+          cd ../examples/duel && go build ./... && go vet ./...
+          cd ../wander && go build ./... && go vet ./...
       - name: tests under a virtual display
-        run: xvfb-run -a sh -c 'just check-render check-examples'
+        run: xvfb-run -a sh -c 'just check-render check-duel check-wander'

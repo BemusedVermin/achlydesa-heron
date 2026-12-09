@@ -1,4 +1,4 @@
-// Package engine is a headless, deterministic simulation core that provides patterns and no instances of them: it composes the subsystems (world, events, actions, space, content, templates, rules) into an Engine whose fields expose each of them.
+// Package engine is a headless, deterministic simulation core that provides patterns and no instances of them: it composes the subsystems (world, events, actions, content, templates, rules and the attached modules) into an Engine whose fields expose each of them.
 package engine
 
 import (
@@ -7,21 +7,23 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/events"
+	"github.com/BemusedVermin/achlydesa-heron/engine/internal/sealing"
+	"github.com/BemusedVermin/achlydesa-heron/engine/module"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
 
-// Registry collects a game's types and Go logic before Load, one schema per subsystem; its zero value is ready to use, and one registry can build any number of engines.
+// Registry collects a game's types and Go logic before Load, one schema per subsystem; its zero value is ready to use, and the first successful Load or Resume seals it, so every later registration returns an error, and a sealed registry can still build any number of engines.
 type Registry struct {
 	ready   bool
 	initErr error
+	guard   sealing.Guard
 
 	world     world.Schema
 	content   content.Schema
 	events    events.Schema
-	space     space.Schema
+	modules   module.Schema
 	rules     rules.Schema
 	actions   actions.Handles
 	templates templates.Handles
@@ -33,6 +35,11 @@ func (r *Registry) init() error {
 		return r.initErr
 	}
 	r.ready = true
+	r.world.Guard(&r.guard)
+	r.content.Guard(&r.guard)
+	r.events.Guard(&r.guard)
+	r.modules.Guard(&r.guard)
+	r.rules.Guard(&r.guard)
 	r.world.ResourceOf()
 	r.initErr = actions.RegisterTables(&r.actions, &r.world, &r.content)
 	_, err := r.world.RegisterScoped()
@@ -52,8 +59,8 @@ func (r *Registry) Content() *content.Schema { r.init(); return &r.content }
 // Events returns the schema that event types and presentation feeds are registered in.
 func (r *Registry) Events() *events.Schema { r.init(); return &r.events }
 
-// Space returns the schema that sets the space instance factory.
-func (r *Registry) Space() *space.Schema { r.init(); return &r.space }
+// Modules returns the schema that attached modules, such as a space, are registered in.
+func (r *Registry) Modules() *module.Schema { r.init(); return &r.modules }
 
 // Rules returns the schema that checks, claims, effects, policies, systems and reactions are registered in.
 func (r *Registry) Rules() *rules.Schema { r.init(); return &r.rules }

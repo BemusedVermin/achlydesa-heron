@@ -16,36 +16,51 @@ import (
 // RelationMarker must be the first field of a relation type.
 type RelationMarker = core.RelationMarker
 
-// Table is the handle for one registered component type.
+// Table is the handle for one registered component type; used with a world of another registry it reads nothing and writes nothing.
 type Table[T any] struct {
-	id   uint16
-	core bool
+	id    uint16
+	core  bool
+	owner uint32 // the schema it came from, 0 for a zero handle
 }
 
 var (
 	errCoreTable = errors.New("engine: core components are written only by the subsystem that owns them")
-	errOwnLimit  = errors.New("engine: an entity has at most 64 own resources")
+	errForeign   = errors.New("engine: a table handle is not from this world's registry")
 )
 
-// Get returns e's component, or nil if it has none.
-func (t Table[T]) Get(w *World, e core.Entity) *T {
-	if !w.Alive(e) {
+// of returns the handle's store in w, or nil if the handle is not from the registry w was built from.
+func (t Table[T]) of(w *World) *store[T] {
+	if !w.has(t.owner, t.id) {
 		return nil
 	}
-	return w.tables[t.id].(*store[T]).m.GetUnchecked(e.Raw(privilege.Token{}))
+	st, _ := w.tables[t.id].(*store[T])
+	return st
 }
 
-// Has reports whether e has the component.
+// Get returns e's component, or nil if it has none or the handle is not from w's registry.
+func (t Table[T]) Get(w *World, e core.Entity) *T {
+	st := t.of(w)
+	if st == nil || !w.Alive(e) {
+		return nil
+	}
+	return st.m.GetUnchecked(e.Raw(privilege.Token{}))
+}
+
+// Has reports whether e has the component; it is false if the handle is not from w's registry.
 func (t Table[T]) Has(w *World, e core.Entity) bool {
-	return w.Alive(e) && w.tables[t.id].(*store[T]).m.HasUnchecked(e.Raw(privilege.Token{}))
+	st := t.of(w)
+	return st != nil && w.Alive(e) && st.m.HasUnchecked(e.Raw(privilege.Token{}))
 }
 
-// Add queues adding the component to e; it returns an error on a table a subsystem owns.
+// Add queues adding the component to e, or writing it if e has it; it returns an error on a table a subsystem owns and on a handle that is not from w's registry.
 func (t Table[T]) Add(w *World, e core.Entity, v T) error {
 	if t.core {
 		return errCoreTable
 	}
-	st := w.tables[t.id].(*store[T])
+	st := t.of(w)
+	if st == nil {
+		return errForeign
+	}
 	if len(st.adds) == 0 {
 		w.dirty = append(w.dirty, t.id)
 	}
@@ -54,10 +69,13 @@ func (t Table[T]) Add(w *World, e core.Entity, v T) error {
 	return nil
 }
 
-// Remove queues removing the component from e; it returns an error on a table a subsystem owns.
+// Remove queues removing the component from e; it returns an error on a table a subsystem owns and on a handle that is not from w's registry.
 func (t Table[T]) Remove(w *World, e core.Entity) error {
 	if t.core {
 		return errCoreTable
+	}
+	if !w.has(t.owner, t.id) {
+		return errForeign
 	}
 	w.log.Queue(Command{Kind: CommandRemove, Table: t.id, Entity: e})
 	return nil
@@ -66,25 +84,34 @@ func (t Table[T]) Remove(w *World, e core.Entity) error {
 // Index returns the table's index in registration order.
 func (t Table[T]) Index() uint16 { return t.id }
 
-// Links is the handle for one registered relation type.
-type Links[R any] struct{ id uint16 }
+// Links is the handle for one registered relation type; used with a world of another registry it does nothing and finds no target.
+type Links[R any] struct {
+	id    uint16
+	owner uint32 // the schema it came from, 0 for a zero handle
+}
 
-// Relate queues linking from to to; an entity has at most one target per relation type.
+// Relate queues linking from to to; an entity has at most one target per relation type. A handle that is not from w's registry queues nothing.
 func (l Links[R]) Relate(w *World, from, to core.Entity) {
+	if !w.has(l.owner, l.id) {
+		return
+	}
 	w.log.Queue(Command{Kind: CommandRelate, Table: l.id, Entity: from, Other: to})
 }
 
-// Unrelate queues removing from's link; unlinking a resource interrupts whatever holds it.
+// Unrelate queues removing from's link; unlinking a resource interrupts whatever holds it. A handle that is not from w's registry queues nothing.
 func (l Links[R]) Unrelate(w *World, from core.Entity) {
+	if !w.has(l.owner, l.id) {
+		return
+	}
 	w.log.Queue(Command{Kind: CommandUnrelate, Table: l.id, Entity: from})
 }
 
-// Target returns the entity from is linked to, or the zero entity.
+// Target returns the entity from is linked to, or the zero entity, which is also what a handle that is not from w's registry finds.
 func (l Links[R]) Target(w *World, from core.Entity) core.Entity {
-	if !w.Alive(from) {
+	if !w.has(l.owner, l.id) || !w.Alive(from) {
 		return core.Entity{}
 	}
-	return core.Wrap(privilege.Token{}, w.tables[l.id].target(from.Raw(privilege.Token{})))
+	return w.wrap(w.tables[l.id].target(from.Raw(privilege.Token{})))
 }
 
 // Index returns the relation's table index.
@@ -120,7 +147,7 @@ func filter[F any](w *World, key [5]uint16, mk func(*ecs.World) *F) *F {
 	return f
 }
 
-// The QueryN functions return a closure small enough to inline, so a range loop over it allocates nothing.
+// The QueryN functions return a closure small enough to inline, so a range loop over it allocates nothing; a query with a handle that is not from w's registry yields nothing.
 
 // Query1 iterates every entity that has the component.
 func Query1[A any](w *World, a Table[A]) iter.Seq2[core.Entity, *A] {
@@ -128,9 +155,12 @@ func Query1[A any](w *World, a Table[A]) iter.Seq2[core.Entity, *A] {
 }
 
 func query1[A any](w *World, a Table[A], yield func(core.Entity, *A) bool) {
+	if !w.has(a.owner, a.id) {
+		return
+	}
 	q := filter(w, [5]uint16{1, a.id}, ecs.NewFilter1[A]).Query()
 	for q.Next() {
-		if !yield(core.Wrap(privilege.Token{}, q.Entity()), q.Get()) {
+		if !yield(w.wrap(q.Entity()), q.Get()) {
 			q.Close()
 			return
 		}
@@ -143,10 +173,13 @@ func Query2[A, B any](w *World, a Table[A], b Table[B]) iter.Seq2[core.Entity, R
 }
 
 func query2[A, B any](w *World, a Table[A], b Table[B], yield func(core.Entity, Row2[A, B]) bool) {
+	if !w.has(a.owner, a.id) || !w.has(b.owner, b.id) {
+		return
+	}
 	q := filter(w, [5]uint16{2, a.id, b.id}, ecs.NewFilter2[A, B]).Query()
 	for q.Next() {
 		pa, pb := q.Get()
-		if !yield(core.Wrap(privilege.Token{}, q.Entity()), Row2[A, B]{pa, pb}) {
+		if !yield(w.wrap(q.Entity()), Row2[A, B]{pa, pb}) {
 			q.Close()
 			return
 		}
@@ -159,10 +192,13 @@ func Query3[A, B, C any](w *World, a Table[A], b Table[B], c Table[C]) iter.Seq2
 }
 
 func query3[A, B, C any](w *World, a Table[A], b Table[B], c Table[C], yield func(core.Entity, Row3[A, B, C]) bool) {
+	if !w.has(a.owner, a.id) || !w.has(b.owner, b.id) || !w.has(c.owner, c.id) {
+		return
+	}
 	q := filter(w, [5]uint16{3, a.id, b.id, c.id}, ecs.NewFilter3[A, B, C]).Query()
 	for q.Next() {
 		pa, pb, pc := q.Get()
-		if !yield(core.Wrap(privilege.Token{}, q.Entity()), Row3[A, B, C]{pa, pb, pc}) {
+		if !yield(w.wrap(q.Entity()), Row3[A, B, C]{pa, pb, pc}) {
 			q.Close()
 			return
 		}
@@ -175,10 +211,13 @@ func Query4[A, B, C, D any](w *World, a Table[A], b Table[B], c Table[C], d Tabl
 }
 
 func query4[A, B, C, D any](w *World, a Table[A], b Table[B], c Table[C], d Table[D], yield func(core.Entity, Row4[A, B, C, D]) bool) {
+	if !w.has(a.owner, a.id) || !w.has(b.owner, b.id) || !w.has(c.owner, c.id) || !w.has(d.owner, d.id) {
+		return
+	}
 	q := filter(w, [5]uint16{4, a.id, b.id, c.id, d.id}, ecs.NewFilter4[A, B, C, D]).Query()
 	for q.Next() {
 		pa, pb, pc, pd := q.Get()
-		if !yield(core.Wrap(privilege.Token{}, q.Entity()), Row4[A, B, C, D]{pa, pb, pc, pd}) {
+		if !yield(w.wrap(q.Entity()), Row4[A, B, C, D]{pa, pb, pc, pd}) {
 			q.Close()
 			return
 		}

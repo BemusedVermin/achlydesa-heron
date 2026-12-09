@@ -99,8 +99,11 @@ func saveable(t reflect.Type, seen map[reflect.Type]bool) error {
 	return fmt.Errorf("%s values cannot be saved", t)
 }
 
-// Codec encodes and decodes values by reflection, entities as themselves and definition references by name.
-type Codec struct{ Names Names }
+// Codec encodes and decodes values by reflection, entities as their ID and generation and definition references by name.
+type Codec struct {
+	Names Names
+	World uint32 // the identity of the world whose entities it decodes
+}
 
 // Encode encodes v as a tree of plain values that marshals to JSON.
 func (c Codec) Encode(v reflect.Value) (any, error) {
@@ -170,7 +173,7 @@ func (c Codec) Decode(v reflect.Value, data any) error {
 		if err := e.UnmarshalJSON(b); err != nil {
 			return err
 		}
-		v.Set(reflect.ValueOf(e))
+		v.Set(reflect.ValueOf(core.Wrap(privilege.Token{}, c.World, e.Raw(privilege.Token{}))))
 		return nil
 	case reflect.PointerTo(t).Implements(referenceLikeType):
 		v.SetZero()
@@ -263,4 +266,53 @@ func (c Codec) Decode(v reflect.Value, data any) error {
 		return fmt.Errorf("%s values cannot be restored", t)
 	}
 	return nil
+}
+
+// adopt gives every entity v holds through pointers, slices, arrays and structs, though not maps or interfaces, the world identity given.
+func adopt(v reflect.Value, world uint32) {
+	if !holdsEntity(v.Type(), map[reflect.Type]bool{}) {
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if !v.IsNil() {
+			adopt(v.Elem(), world)
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			adopt(v.Index(i), world)
+		}
+	case reflect.Struct:
+		if v.Type() == entityType {
+			v = exposed(v)
+			e := v.Interface().(core.Entity)
+			v.Set(reflect.ValueOf(core.Wrap(privilege.Token{}, world, e.Raw(privilege.Token{}))))
+			return
+		}
+		for i := range v.NumField() {
+			adopt(v.Field(i), world)
+		}
+	}
+}
+
+// holdsEntity reports whether a value of type t can hold an entity that adopt reaches.
+func holdsEntity(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if t == entityType {
+		return true
+	}
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return holdsEntity(t.Elem(), seen)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if holdsEntity(t.Field(i).Type, seen) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -15,8 +16,8 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
+	"github.com/BemusedVermin/achlydesa-heron/engine/events"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
@@ -72,20 +73,6 @@ type stressConfig struct {
 	policy  func(st *stressScene, c *rules.Context, buf []actions.Intent) []actions.Intent // registered as "busy"
 	extra   func(r *engine.Registry, st *stressScene) error                                // more registrations
 }
-
-// stressSpace is a placeholder space; positions live in the stressPosition component.
-type stressSpace struct{}
-
-func (stressSpace) At(core.Entity) (core.Point, bool)                           { return core.Point{}, false }
-func (stressSpace) Place(core.Entity, core.Point)                               {}
-func (stressSpace) Snapshot() ([]byte, error)                                   { return nil, nil }
-func (stressSpace) Restore([]byte) error                                        { return nil }
-func (stressSpace) Near(_ core.Point, _ float32, b []core.Entity) []core.Entity { return b }
-func (stressSpace) CellAt(core.Point) core.Cell                                 { return 0 }
-func (stressSpace) Center(core.Cell) core.Point                                 { return core.Point{} }
-func (stressSpace) Neighbors(_ core.Cell, buf []core.Step) []core.Step          { return buf }
-func (stressSpace) Distance(core.Point, core.Point) float32                     { return 0 }
-func (stressSpace) Visible(core.Point, core.Point) bool                         { return true }
 
 // Arms are kind 1, legs kind 2, the head kind 3.
 const stressActions = `
@@ -189,9 +176,6 @@ func newStressScene(tb testing.TB, seed uint64, config stressConfig) (*engine.En
 	}
 	st := &stressScene{}
 	var r engine.Registry
-	if err := space.Use(r.Space(), func() core.Space { return stressSpace{} }); err != nil {
-		tb.Fatal(err)
-	}
 	var err error
 	if st.pos, err = world.Component[stressPosition](r.World(), "pos"); err != nil {
 		tb.Fatal(err)
@@ -206,7 +190,7 @@ func newStressScene(tb testing.TB, seed uint64, config stressConfig) (*engine.En
 		tb.Fatal(err)
 	}
 	// Claims one free part of the kind, or every part of it; a busy part makes the claim conflict.
-	err = rules.Claim(r.Rules(), "parts", func(c *rules.Context, p partParameters, cl *actions.Claims) {
+	err = rules.Claim(r.Rules(), "parts", func(c *rules.Context, p partParameters, cl *actions.Claims) error {
 		var busy core.Entity
 		for e := range c.World.Resources(c.Agent) {
 			pt := st.part.Get(c.World, e)
@@ -217,7 +201,7 @@ func newStressScene(tb testing.TB, seed uint64, config stressConfig) (*engine.En
 				cl.Own = append(cl.Own, e)
 			} else if c.Actions.Free(e) {
 				cl.Own = append(cl.Own, e)
-				return
+				return nil
 			} else {
 				busy = e
 			}
@@ -225,34 +209,41 @@ func newStressScene(tb testing.TB, seed uint64, config stressConfig) (*engine.En
 		if len(cl.Own) == 0 && !busy.IsZero() {
 			cl.Own = append(cl.Own, busy)
 		}
+		return nil
 	})
 	if err != nil {
 		tb.Fatal(err)
 	}
-	err = rules.Effect(r.Rules(), "push", func(c *rules.Context, p pushParameters) {
+	err = rules.Effect(r.Rules(), "push", func(c *rules.Context, p pushParameters) error {
 		v := st.vel.Get(c.World, c.Agent)
 		a := c.Rand.Float64() * 2 * math.Pi
 		v.X, v.Y = p.Speed*float32(math.Cos(a)), p.Speed*float32(math.Sin(a))
+		return nil
 	})
 	if err != nil {
 		tb.Fatal(err)
 	}
-	if err := rules.Effect(r.Rules(), "tally", func(c *rules.Context, _ struct{}) { st.score.Get(c.World, c.Agent).V++ }); err != nil {
+	if err := rules.Effect(r.Rules(), "tally", func(c *rules.Context, _ struct{}) error {
+		st.score.Get(c.World, c.Agent).V++
+		return nil
+	}); err != nil {
 		tb.Fatal(err)
 	}
-	policy := func(c *rules.Context, buf []actions.Intent) []actions.Intent {
+	policy := func(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
 		for range 3 {
 			buf = append(buf, actions.Intent{Action: st.acts[c.Rand.IntN(len(st.acts))]})
 		}
-		return buf
+		return buf, nil
 	}
 	if config.policy != nil {
-		policy = func(c *rules.Context, buf []actions.Intent) []actions.Intent { return config.policy(st, c, buf) }
+		policy = func(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
+			return config.policy(st, c, buf), nil
+		}
 	}
 	if err := rules.Policy(r.Rules(), "busy", policy); err != nil {
 		tb.Fatal(err)
 	}
-	err = rules.System(r.Rules(), "move", actions.Begin, nil, func(environment *rules.Environment, rng *rand.Rand) {
+	err = rules.System(r.Rules(), "move", actions.Begin, nil, func(environment *rules.Environment, rng *rand.Rand) error {
 		for _, row := range world.Query2(environment.World, st.pos, st.vel) {
 			p, v := row.A, row.B
 			if rng.IntN(64) == 0 {
@@ -267,6 +258,7 @@ func newStressScene(tb testing.TB, seed uint64, config stressConfig) (*engine.En
 				v.Y = -v.Y
 			}
 		}
+		return nil
 	})
 	if err != nil {
 		tb.Fatal(err)
@@ -304,7 +296,7 @@ func newStressScene(tb testing.TB, seed uint64, config stressConfig) (*engine.En
 }
 
 func (st *stressScene) spawn(environment *rules.Environment, p stressPosition) (core.Entity, error) {
-	e, err := environment.Templates.Spawn(st.walker, core.Point{X: p.X, Y: p.Y})
+	e, err := environment.Templates.Spawn(st.walker)
 	if err != nil {
 		return e, err
 	}
@@ -314,7 +306,7 @@ func (st *stressScene) spawn(environment *rules.Environment, p stressPosition) (
 func stepN(tb testing.TB, s *engine.Engine, n int) {
 	tb.Helper()
 	for range n {
-		if err := s.Step(core.Input{}); err != nil {
+		if err := s.Step(); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -338,7 +330,7 @@ func BenchmarkStress(b *testing.B) {
 			b.StopTimer()
 		}
 		t0 := stressNow()
-		if err := s.Step(core.Input{}); err != nil {
+		if err := s.Step(); err != nil {
 			b.Fatal(err)
 		}
 		durs[i] = time.Duration(stressNow() - t0)
@@ -388,7 +380,7 @@ func TestStressNoAllocPerTick(t *testing.T) {
 	s := newStress(t, 1)
 	stepN(t, s, stressWarmup)
 	var err error
-	allocs := testing.AllocsPerRun(200, func() { err = s.Step(core.Input{}) })
+	allocs := testing.AllocsPerRun(200, func() { err = s.Step() })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,20 +389,44 @@ func TestStressNoAllocPerTick(t *testing.T) {
 	}
 }
 
+// stressInput is an injected input event.
+type stressInput struct {
+	Who   core.Entity
+	Value int32
+}
+
 func TestInputRecordingNoAllocBeforeWrap(t *testing.T) {
-	s := newStress(t, 1)
+	var input events.Event[stressInput]
+	s, _ := newStressScene(t, 1, stressConfig{agents: stressAgents, extra: func(r *engine.Registry, _ *stressScene) error {
+		var err error
+		input, err = events.RegisterInput(r.Events(), "stress_input", func(i stressInput) core.Entity { return i.Who })
+		return err
+	}})
 	stepN(t, s, stressWarmup)
-	in := core.Input{Actions: make([]core.InputAction, core.MaxInputActions)}
 	var err error
-	allocs := testing.AllocsPerRun(200, func() { err = s.Step(in) })
+	allocs := testing.AllocsPerRun(200, func() {
+		for i := range s.InputLimit() {
+			if e := engine.Inject(s, engine.Source(i%3), input, stressInput{Value: int32(i)}); e != nil {
+				err = e
+			}
+		}
+		if e := s.Step(); e != nil {
+			err = e
+		}
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if allocs != 0 || s.Tick() >= 3600 {
 		t.Fatalf("%v allocations per tick recording input at tick %d, want 0 before the ring wraps", allocs, s.Tick())
 	}
-	if err := s.Step(core.Input{Actions: make([]core.InputAction, core.MaxInputActions+1)}); err == nil {
-		t.Fatal("an input over MaxInputActions was accepted")
+	for range s.InputLimit() {
+		if err := engine.Inject(s, 0, input, stressInput{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := engine.Inject(s, 0, input, stressInput{}); !errors.Is(err, engine.ErrInputFull) {
+		t.Fatalf("an input over InputLimit gave %v, want ErrInputFull", err)
 	}
 }
 
@@ -429,8 +445,8 @@ func TestStressDeterminism(t *testing.T) {
 		t.Fatal("different seeds gave the same hash after 10,000 ticks")
 	}
 	// Golden references: a refactor must not change a hash.
-	if a != 0x3ec781ac986dc5ec || c != 0xd29158e9d34b7e4a {
-		t.Fatalf("hashes after 10,000 ticks are %x and %x, want 3ec781ac986dc5ec and d29158e9d34b7e4a", a, c)
+	if a != 0xb371953ed94d7dec || c != 0xf3f46c75f1bd51aa {
+		t.Fatalf("hashes after 10,000 ticks are %x and %x, want b371953ed94d7dec and f3f46c75f1bd51aa", a, c)
 	}
 }
 
@@ -448,4 +464,4 @@ func TestStressSaveGolden(t *testing.T) {
 	}
 }
 
-const saveGolden = "3ce0458e4f9eba30"
+const saveGolden = "86481a34563e825f"

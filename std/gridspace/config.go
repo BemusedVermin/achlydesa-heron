@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-
-	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 )
 
 // Moves is how many neighbours a cell has; its zero value is invalid, so a Config always states it.
@@ -85,11 +83,20 @@ func (c Config) distance(dx, dy float64) float64 {
 	return math.Hypot(dx, dy)
 }
 
-// Cell packs cell (x, y) into an core.Cell; any int32 pair packs, inside the bounds or not.
-func Cell(x, y int32) core.Cell { return core.Cell(uint64(uint32(x))<<32 | uint64(uint32(y))) }
+// Cell is an opaque cell this package packs from its coordinates with MakeCell.
+type Cell uint64
+
+// Step is one traversable move to a neighbouring cell and what it costs, in metres.
+type Step struct {
+	To   Cell
+	Cost float32
+}
+
+// MakeCell packs cell (x, y) into a Cell; any int32 pair packs, inside the bounds or not.
+func MakeCell(x, y int32) Cell { return Cell(uint64(uint32(x))<<32 | uint64(uint32(y))) }
 
 // Coordinates unpacks a cell made by this package.
-func Coordinates(c core.Cell) (x, y int32) { return int32(uint32(uint64(c) >> 32)), int32(uint32(c)) }
+func Coordinates(c Cell) (x, y int32) { return int32(uint32(uint64(c) >> 32)), int32(uint32(c)) }
 
 // cellCoordinate returns the cell coordinate holding metre v, clamped to the int32 range.
 func cellCoordinate(v float32, size float32) int32 {

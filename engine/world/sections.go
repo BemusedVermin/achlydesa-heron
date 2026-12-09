@@ -39,6 +39,7 @@ func (p *Pool) Restore(in *snapshot.Reader) error {
 		return err
 	}
 	w.ecs.Unsafe().LoadEntities(&pool)
+	w.limit = uint32(len(pool.Entities))
 	w.reserve, w.born = nil, nil
 	for name, dst := range map[string]any{"Reserve": &w.reserve, "ReserveTarget": &w.reserveTarget, "Born": &w.born, "NextBorn": &w.nextBorn} {
 		if err := in.Get(name, dst); err != nil {

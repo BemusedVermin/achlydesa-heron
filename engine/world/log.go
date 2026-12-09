@@ -35,7 +35,6 @@ type Command struct {
 	Index  uint32
 	Entity core.Entity
 	Other  core.Entity
-	At     core.Point
 }
 
 // SavedCommand is a command as a save holds it: a name instead of the IDs that renumber.
@@ -44,8 +43,7 @@ type SavedCommand struct {
 	Name   string      `json:",omitempty"`
 	Entity core.Entity `json:"E"`
 	Other  core.Entity `json:"E2"`
-	At     core.Point
-	Value  any `json:"V,omitempty"`
+	Value  any         `json:"V,omitempty"`
 }
 
 // CommandHandler is how the subsystem that owns a kind applies, saves and restores its commands.
@@ -82,8 +80,8 @@ func (l *Log) Queue(c Command) { l.cmds = append(l.cmds, c) }
 // Len returns the number of commands waiting.
 func (l *Log) Len() int { return len(l.cmds) }
 
-// Apply runs every waiting command in order, including those queued while it runs, reports each error and empties the log.
-func (l *Log) Apply(fail func(error)) {
+// Apply runs every waiting command in order, including those queued while it runs, reports each error and empties the log; once halted reports true it stops, and the commands not yet applied stay queued.
+func (l *Log) Apply(fail func(error), halted func() bool) {
 	for i := 0; i < len(l.cmds); i++ {
 		c := l.cmds[i]
 		if c.Kind >= kindCount || l.handlers[c.Kind].Apply == nil {
@@ -93,6 +91,10 @@ func (l *Log) Apply(fail func(error)) {
 		apply := l.handlers[c.Kind].Apply
 		if err := apply(c); err != nil {
 			fail(err)
+		}
+		if halted() {
+			l.cmds = append(l.cmds[:0], l.cmds[i+1:]...)
+			return
 		}
 	}
 	l.cmds = l.cmds[:0]
@@ -113,7 +115,7 @@ func (l *Log) Save(w *snapshot.Writer) error {
 			return err
 		}
 		s.Kind = c.Kind
-		s.Entity, s.Other, s.At = c.Entity, c.Other, c.At
+		s.Entity, s.Other = c.Entity, c.Other
 		out = append(out, s)
 	}
 	return w.Put("Cmds", out)
@@ -130,7 +132,7 @@ func (l *Log) Restore(r *snapshot.Reader) error {
 			return fmt.Errorf("engine: command kind %d in the save is unknown", s.Kind)
 		}
 		c, err := l.handlers[s.Kind].Restore(s)
-		c.Kind, c.Entity, c.Other, c.At = s.Kind, s.Entity, s.Other, s.At
+		c.Kind, c.Entity, c.Other = s.Kind, s.Entity, s.Other
 		l.Queue(c)
 		if err != nil {
 			return err

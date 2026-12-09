@@ -15,6 +15,7 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
+	"github.com/BemusedVermin/achlydesa-heron/physics/geometry"
 )
 
 const (
@@ -32,14 +33,17 @@ const wanderData = `
 solid = true
 
 [template.wanderer]
-policy = "wander"
-body   = { radius = 0.3 }
-steer  = { speed = 1.4 }
+policy  = "wander"
+body    = { radius = 0.3 }
+heading = {}
+speed   = 1.4
 
 [template.solid_wanderer]
-policy = "wander"
-body   = { radius = 0.3, solid = true }
-steer  = { speed = 1.4 }
+policy  = "wander"
+body    = { radius = 0.3 }
+solid   = {}
+heading = {}
+speed   = 1.4
 `
 
 type wanderScene struct {
@@ -77,18 +81,29 @@ func (w *wanderScene) register(tb testing.TB) *engine.Registry {
 	if w.h, err = Register(r, testConfig, wanderGenerate); err != nil {
 		tb.Fatal(err)
 	}
-	err = rules.Policy(r.Rules(), "wander", func(c *rules.Context, buf []actions.Intent) []actions.Intent {
-		st := w.h.Steer.Get(c.World, c.Agent)
-		if st != nil && ((st.X == 0 && st.Y == 0) || c.Rand.IntN(120) == 0) {
-			a := c.Rand.Float64() * 2 * math.Pi
-			st.X, st.Y = float32(math.Cos(a)), float32(math.Sin(a))
-		}
-		return buf
+	err = rules.Policy(r.Rules(), "wander", func(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
+		wanderHeading(c, w.h)
+		return buf, nil
 	})
 	if err != nil {
 		tb.Fatal(err)
 	}
 	return r
+}
+
+// wanderHeading turns the agent to a random direction when it stands still and now and then otherwise, and returns the heading it will have; false if it has none.
+func wanderHeading(c *rules.Context, h Handles) (Heading, bool) {
+	heading := h.Heading.Get(c.World, c.Agent)
+	if heading == nil {
+		return Heading{}, false
+	}
+	next := *heading
+	if (next.X == 0 && next.Y == 0) || c.Rand.IntN(120) == 0 {
+		a := c.Rand.Float64() * 2 * math.Pi
+		next = Heading{X: float32(math.Cos(a)), Y: float32(math.Sin(a))}
+		*heading = next
+	}
+	return next, true
 }
 
 func (w *wanderScene) lookup(tb testing.TB) {
@@ -100,7 +115,7 @@ func (w *wanderScene) lookup(tb testing.TB) {
 		tb.Fatal("terrain missing")
 	}
 	var ok bool
-	if w.sp, ok = From(w.s.Space); !ok {
+	if w.sp, ok = From(w.s.Modules); !ok {
 		tb.Fatal("the engine's space is not a hexspace")
 	}
 }
@@ -140,7 +155,7 @@ func (w *wanderScene) load(tb testing.TB, r *engine.Registry, seed uint64) *wand
 		if v.solid && len(v.bodies)%solidEvery == 0 {
 			t = solidTmpl
 		}
-		e, err := v.s.Templates.Spawn(t, core.Point{X: x, Y: y})
+		e, err := spawnPlaced(v.s, v.sp, t, geometry.Point{X: x, Y: y})
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -151,17 +166,13 @@ func (w *wanderScene) load(tb testing.TB, r *engine.Registry, seed uint64) *wand
 
 func (w *wanderScene) hashes(tb testing.TB) [2]uint64 {
 	tb.Helper()
-	sh, ok := w.s.Space.Hash()
-	if !ok {
-		tb.Fatal("hexspace has no SpaceHash")
-	}
-	return [2]uint64{w.s.Hash(), sh}
+	return [2]uint64{w.s.Hash(), w.sp.Hash()}
 }
 
 func (w *wanderScene) step(tb testing.TB, n int) {
 	tb.Helper()
 	for range n {
-		if err := w.s.Step(core.Input{}); err != nil {
+		if err := w.s.Step(); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -217,7 +228,7 @@ func TestWanderNoAllocPerTick(t *testing.T) {
 		w := newWanderWith(t, 1, solid)
 		w.step(t, wanderWarmup)
 		var err error
-		allocs := testing.AllocsPerRun(200, func() { err = w.s.Step(core.Input{}) })
+		allocs := testing.AllocsPerRun(200, func() { err = w.s.Step() })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -243,7 +254,7 @@ func testWanderSaveResume(t *testing.T, solid bool) {
 	saved := w.hashes(t)
 	w.step(t, 300)
 
-	v := &wanderScene{}
+	v := &wanderScene{solid: solid}
 	r := v.register(t)
 	var err error
 	if v.s, err = engine.Resume(r, wanderFS(), &save); err != nil {
@@ -253,7 +264,7 @@ func testWanderSaveResume(t *testing.T, solid bool) {
 	if got := v.hashes(t); got != saved {
 		t.Fatalf("resumed hashes %x, saved %x", got, saved)
 	}
-	near := v.sp.Near(core.Point{}, 1000, nil)
+	near := v.sp.Near(geometry.Point{}, 1000, nil)
 	if len(near) != wanderBodies {
 		t.Fatalf("after Resume Near finds %d bodies, want %d", len(near), wanderBodies)
 	}
@@ -289,16 +300,17 @@ func TestTwoEnginesIndependent(t *testing.T) {
 	}
 }
 
-// TestForget despawns a body after the index pass and checks Near and At no longer find it.
-func TestForget(t *testing.T) {
+// TestDespawn despawns a body after the index pass and checks Near and At no longer find it.
+func TestDespawn(t *testing.T) {
 	w := &wanderScene{}
 	r := w.register(t)
 	var victim core.Entity
-	err := rules.System(r.Rules(), "test.despawn", actions.Advance, nil, func(environment *rules.Environment, _ *rand.Rand) {
+	err := rules.System(r.Rules(), "test.despawn", actions.Advance, nil, func(environment *rules.Environment, _ *rand.Rand) error {
 		if !victim.IsZero() {
 			environment.World.Despawn(victim)
 			victim = core.Entity{}
 		}
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -326,7 +338,7 @@ func TestForget(t *testing.T) {
 func TestWanderNear(t *testing.T) {
 	w := newWander(t, 4)
 	w.step(t, 60)
-	before := make([]core.Point, len(w.bodies))
+	before := make([]geometry.Point, len(w.bodies))
 	for i, e := range w.bodies {
 		before[i], _ = w.sp.At(e)
 	}
@@ -343,7 +355,7 @@ func TestWanderNear(t *testing.T) {
 	rng := rand.New(rand.NewPCG(4, 4))
 	var got []core.Entity
 	for range 200 {
-		p := core.Point{X: rng.Float32()*120 - 60, Y: rng.Float32()*120 - 60}
+		p := geometry.Point{X: rng.Float32()*120 - 60, Y: rng.Float32()*120 - 60}
 		radius := rng.Float32() * 12
 		got = w.sp.Near(p, radius, got[:0])
 		var want int
@@ -382,7 +394,7 @@ func benchWander(b *testing.B, solid bool) {
 			b.StopTimer()
 		}
 		t0 := benchNow()
-		if err := w.s.Step(core.Input{}); err != nil {
+		if err := w.s.Step(); err != nil {
 			b.Fatal(err)
 		}
 		durs[i] = time.Duration(benchNow() - t0)

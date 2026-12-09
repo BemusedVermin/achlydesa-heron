@@ -10,7 +10,8 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine"
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
+	"github.com/BemusedVermin/achlydesa-heron/engine/module"
+	"github.com/BemusedVermin/achlydesa-heron/physics/geometry"
 )
 
 // Terrain is a terrain type decoded from a [terrain.<name>] section; solid blocks movement and opaque blocks sight, independently.
@@ -52,7 +53,7 @@ func Register(r *engine.Registry, config Config, generate func(defs *content.Def
 	if _, err := content.Register[Terrain](r.Content(), "terrain"); err != nil {
 		return err
 	}
-	return space.Use(r.Space(), func() core.Space { return newSpace(config, generate) })
+	return module.Register(r.Modules(), "gridspace", func() *Space { return newSpace(config, generate) })
 }
 
 func newSpace(config Config, generate func(*content.Definitions, []core.Reference[Terrain])) *Space {
@@ -68,20 +69,31 @@ func newSpace(config Config, generate func(*content.Definitions, []core.Referenc
 	return sp
 }
 
-// From returns the space host's gridspace instance; false if its space is not one.
-func From(h *space.Host) (*Space, bool) {
-	return space.As[*Space](h)
+// From returns the engine's gridspace instance from its modules; false if gridspace is not registered.
+func From(h *module.Host) (*Space, bool) {
+	return module.Find[*Space](h)
 }
 
 // Config returns the layout the space was registered with.
 func (sp *Space) Config() Config { return sp.config }
 
-// Bind keeps the content and generates the terrain from its definitions (space.Binder).
-func (sp *Space) Bind(b space.Binding) error {
+// Configuration returns the Config as JSON, so Resume refuses a save made under another layout (module.Configured).
+func (sp *Space) Configuration() ([]byte, error) { return json.Marshal(sp.config) }
+
+// Bind keeps the content, adopts the entities a restored snapshot held into the world and generates the terrain from its definitions (module.Binder).
+func (sp *Space) Bind(b module.Binding) error {
 	if b.Content == nil {
 		return errors.New("gridspace: Bind needs the content")
 	}
 	sp.content = b.Content
+	if b.World != nil {
+		for i, e := range sp.entities {
+			if adopted := b.World.Adopt(e); adopted != e { // Restore decoded them with no world
+				delete(sp.slots, e)
+				sp.entities[i], sp.slots[adopted] = adopted, int32(i)
+			}
+		}
+	}
 	cells := make([]core.Reference[Terrain], len(sp.terrain))
 	sp.generate(b.Content, cells)
 	sp.palette = sp.palette[:1]
@@ -120,7 +132,7 @@ func (sp *Space) def(i int32) *Terrain {
 	return content.Get(sp.content, sp.palette[sp.terrain[i]])
 }
 
-// Solid reports whether cell (x, y) blocks movement; outside the bounds is solid. Not counted in SpaceQueries.
+// Solid reports whether cell (x, y) blocks movement; outside the bounds is solid. Not counted as a query.
 func (sp *Space) Solid(x, y int32) bool {
 	i, ok := sp.index(x, y)
 	if !ok {
@@ -130,7 +142,7 @@ func (sp *Space) Solid(x, y int32) bool {
 	return t != nil && t.Solid
 }
 
-// Opaque reports whether cell (x, y) blocks sight; outside the bounds is opaque. Not counted in SpaceQueries.
+// Opaque reports whether cell (x, y) blocks sight; outside the bounds is opaque. Not counted as a query.
 func (sp *Space) Opaque(x, y int32) bool {
 	i, ok := sp.index(x, y)
 	if !ok {
@@ -140,7 +152,7 @@ func (sp *Space) Opaque(x, y int32) bool {
 	return t != nil && t.Opaque
 }
 
-// TerrainAt returns the terrain of cell (x, y); zero is open ground, and outside the bounds. For viewers and tools; not counted in SpaceQueries.
+// TerrainAt returns the terrain of cell (x, y); zero is open ground, and outside the bounds. For viewers and tools; not counted as a query.
 func (sp *Space) TerrainAt(x, y int32) core.Reference[Terrain] {
 	i, ok := sp.index(x, y)
 	if !ok {
@@ -150,13 +162,13 @@ func (sp *Space) TerrainAt(x, y int32) core.Reference[Terrain] {
 }
 
 // Center returns the point a cell is centred on; Z is 0.
-func (sp *Space) Center(c core.Cell) core.Point {
+func (sp *Space) Center(c Cell) geometry.Point {
 	x, y := Coordinates(c)
 	cs := float64(sp.config.CellSize)
-	return core.Point{X: float32((float64(x) + 0.5) * cs), Y: float32((float64(y) + 0.5) * cs)}
+	return geometry.Point{X: float32((float64(x) + 0.5) * cs), Y: float32((float64(y) + 0.5) * cs)}
 }
 
-func (sp *Space) cellAt(p core.Point) (x, y int32) {
+func (sp *Space) cellAt(p geometry.Point) (x, y int32) {
 	return cellCoordinate(p.X, sp.config.CellSize), cellCoordinate(p.Y, sp.config.CellSize)
 }
 
@@ -229,8 +241,8 @@ func (sp *Space) occupants(c int32, buf []core.Entity) []core.Entity {
 	}
 }
 
-// Place puts a spawning entity in the cell containing p (Z is ignored); a point outside the bounds leaves it unplaced.
-func (sp *Space) Place(e core.Entity, p core.Point) {
+// Place puts an entity in the cell containing p now (Z is ignored), last among its occupants; the game calls it after Spawn, and a point outside the bounds leaves the entity unplaced.
+func (sp *Space) Place(e core.Entity, p geometry.Point) {
 	if c, ok := sp.index(sp.cellAt(p)); ok {
 		sp.put(e, c)
 	}
@@ -246,8 +258,8 @@ func (sp *Space) Move(e core.Entity, x, y int32) bool {
 	return true
 }
 
-// Forget removes a despawned entity from the grid (core.Forgetter).
-func (sp *Space) Forget(e core.Entity) {
+// Despawn removes a despawned entity from the grid (module.Despawner).
+func (sp *Space) Despawn(e core.Entity) {
 	i, ok := sp.slots[e]
 	if !ok {
 		return
@@ -269,12 +281,12 @@ func (sp *Space) CellOf(e core.Entity) (x, y int32, ok bool) {
 }
 
 // At returns the centre of e's cell; false if it is unplaced.
-func (sp *Space) At(e core.Entity) (core.Point, bool) {
+func (sp *Space) At(e core.Entity) (geometry.Point, bool) {
 	x, y, ok := sp.CellOf(e)
 	if !ok {
-		return core.Point{}, false
+		return geometry.Point{}, false
 	}
-	return sp.Center(Cell(x, y)), true
+	return sp.Center(MakeCell(x, y)), true
 }
 
 // Entities appends every placed entity, by cell in row-major order, then in arrival order within a cell.
@@ -286,7 +298,7 @@ func (sp *Space) Entities(buf []core.Entity) []core.Entity {
 }
 
 // Near appends the entities whose cell centre is within radius of p under the metric (Z ignored), in the order of Entities; it visits every cell in the radius's bounding box.
-func (sp *Space) Near(p core.Point, radius float32, buf []core.Entity) []core.Entity {
+func (sp *Space) Near(p geometry.Point, radius float32, buf []core.Entity) []core.Entity {
 	sp.queries++
 	if !(radius >= 0) || p.X != p.X || p.Y != p.Y || len(sp.slots) == 0 {
 		return buf
@@ -311,15 +323,15 @@ func (sp *Space) Near(p core.Point, radius float32, buf []core.Entity) []core.En
 }
 
 // CellAt returns the cell containing p; outside the bounds it is a cell with no neighbours.
-func (sp *Space) CellAt(p core.Point) core.Cell {
+func (sp *Space) CellAt(p geometry.Point) Cell {
 	sp.queries++
-	return Cell(sp.cellAt(p))
+	return MakeCell(sp.cellAt(p))
 }
 
 var directions = [8][2]int32{{1, 0}, {0, 1}, {-1, 0}, {0, -1}, {1, 1}, {-1, 1}, {-1, -1}, {1, -1}}
 
 // Neighbors appends the open cells next to c: east, south, west, north, then with Eight moves the diagonals the Corners rule allows; each costs the metric's distance between the centres. None from a solid cell.
-func (sp *Space) Neighbors(c core.Cell, buf []core.Step) []core.Step {
+func (sp *Space) Neighbors(c Cell, buf []Step) []Step {
 	sp.queries++
 	x, y := Coordinates(c)
 	if sp.Solid(x, y) {
@@ -331,26 +343,26 @@ func (sp *Space) Neighbors(c core.Cell, buf []core.Step) []core.Step {
 			continue
 		}
 		if k < 4 {
-			buf = append(buf, core.Step{To: Cell(nx, ny), Cost: sp.ortho})
+			buf = append(buf, Step{To: MakeCell(nx, ny), Cost: sp.ortho})
 			continue
 		}
 		a, b := !sp.Solid(nx, y), !sp.Solid(x, ny)
 		if sp.config.Corners == NoCutting && !(a && b) || sp.config.Corners == CutOne && !(a || b) {
 			continue
 		}
-		buf = append(buf, core.Step{To: Cell(nx, ny), Cost: sp.diag})
+		buf = append(buf, Step{To: MakeCell(nx, ny), Cost: sp.diag})
 	}
 	return buf
 }
 
 // Distance returns the metric's distance in metres between two points in the plane; Z is ignored.
-func (sp *Space) Distance(a, b core.Point) float32 {
+func (sp *Space) Distance(a, b geometry.Point) float32 {
 	sp.queries++
 	return float32(sp.config.distance(float64(a.X-b.X), float64(a.Y-b.Y)))
 }
 
 // Visible walks a Bresenham line between the two points' cells, always from the lower (x, then y) cell so the answer is symmetric; an opaque cell strictly between blocks it, the end cells never do, a diagonal step passes between two cells that only touch at a corner, and false if either point is outside the bounds.
-func (sp *Space) Visible(from, to core.Point) bool {
+func (sp *Space) Visible(from, to geometry.Point) bool {
 	sp.queries++
 	x0, y0 := sp.cellAt(from)
 	x1, y1 := sp.cellAt(to)
@@ -384,8 +396,10 @@ func (sp *Space) Visible(from, to core.Point) bool {
 	}
 }
 
-// SpaceQueries returns how many Near, CellAt, Neighbors, Distance and Visible calls the space has answered (core.QueryCounter).
-func (sp *Space) SpaceQueries() uint64 { return sp.queries }
+// Counters reports "queries", how many Near, CellAt, Neighbors, Distance and Visible calls the space has answered (module.Counter).
+func (sp *Space) Counters(buf []module.Count) []module.Count {
+	return append(buf, module.Count{Name: "queries", Total: sp.queries})
+}
 
 type placement struct {
 	E    core.Entity
@@ -430,7 +444,7 @@ func (sp *Space) Restore(data []byte) error {
 	return nil
 }
 
-// Hash returns a hash of the terrain, by definition name, and of every placement in the order of Entities (core.Hasher); debug-grade, as entities are hashed by String.
+// Hash returns a hash of the terrain, by definition name, and of every placement in the order of Entities (module.Hasher), which the engine adds to its state hash.
 func (sp *Space) Hash() uint64 {
 	names := make([]uint64, len(sp.palette))
 	for i, ref := range sp.palette {

@@ -4,7 +4,6 @@ import (
 	"slices"
 
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
-	"github.com/BemusedVermin/achlydesa-heron/engine/internal/privilege"
 )
 
 // State is one running action as game code and tools read it.
@@ -14,7 +13,7 @@ type State struct {
 	PhaseName string // the phase's name in data, or ""
 	Elapsed   uint64 // ticks since the phase started
 	Remaining uint64 // ticks until the phase ends
-	Intent    Intent // the intent that started the action, with its target and aim
+	Intent    Intent // the intent that started the action, with its object
 }
 
 // State returns the i-th of the agent's running actions, in the order Actions lists them, and appends the entities it holds to held.
@@ -32,8 +31,8 @@ func (r *Running) State(a *Actions, i int, held []core.Entity) (State, []core.En
 		st.Remaining = in.end - tick
 	}
 	for _, e := range a.dependencies.WorldController.OwnedBy(in.agent) {
-		if _, bit, ok := a.dependencies.WorldController.ResourceOwner(core.Wrap(privilege.Token{}, e)); ok && in.own&(1<<bit) != 0 {
-			held = append(held, core.Wrap(privilege.Token{}, e))
+		if _, bit, ok := a.dependencies.WorldController.ResourceOwner(a.dependencies.WorldController.Wrap(e)); ok && in.own&(1<<bit) != 0 {
+			held = append(held, a.dependencies.WorldController.Wrap(e))
 		}
 	}
 	return st, append(held, in.world[:in.nworld]...)

@@ -1,25 +1,15 @@
-package shapes
+package geometry
 
 import (
 	"math"
 	"math/rand/v2"
-	"slices"
 	"testing"
-	"testing/fstest"
-
-	"github.com/BemusedVermin/achlydesa-heron/engine"
-	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
-	"github.com/BemusedVermin/achlydesa-heron/engine/content"
-	"github.com/BemusedVermin/achlydesa-heron/engine/core"
-	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
-	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 )
 
 func sector(t *testing.T, aimDeg, reach, arc float32) Sector {
 	t.Helper()
 	a := float64(aimDeg) * math.Pi / 180
-	s, err := NewSector(core.Point{}, float32(math.Cos(a)), float32(math.Sin(a)), reach, arc)
+	s, err := NewSector(Point{}, float32(math.Cos(a)), float32(math.Sin(a)), reach, arc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,25 +19,25 @@ func sector(t *testing.T, aimDeg, reach, arc float32) Sector {
 func TestNewSectorErrors(t *testing.T) {
 	nan, inf := float32(math.NaN()), float32(math.Inf(1))
 	for _, c := range []struct {
-		apex               core.Point
+		apex               Point
 		ax, ay, reach, arc float32
 	}{
-		{core.Point{}, 0, 0, 1, 90},
-		{core.Point{}, nan, 1, 1, 90},
-		{core.Point{}, inf, 0, 1, 90},
-		{core.Point{}, 1, 0, -1, 90},
-		{core.Point{}, 1, 0, nan, 90},
-		{core.Point{}, 1, 0, inf, 90},
-		{core.Point{}, 1, 0, 1, -1},
-		{core.Point{}, 1, 0, 1, nan},
-		{core.Point{}, 1, 0, 1, inf},
-		{core.Point{X: nan}, 1, 0, 1, 90},
+		{Point{}, 0, 0, 1, 90},
+		{Point{}, nan, 1, 1, 90},
+		{Point{}, inf, 0, 1, 90},
+		{Point{}, 1, 0, -1, 90},
+		{Point{}, 1, 0, nan, 90},
+		{Point{}, 1, 0, inf, 90},
+		{Point{}, 1, 0, 1, -1},
+		{Point{}, 1, 0, 1, nan},
+		{Point{}, 1, 0, 1, inf},
+		{Point{X: nan}, 1, 0, 1, 90},
 	} {
 		if _, err := NewSector(c.apex, c.ax, c.ay, c.reach, c.arc); err == nil {
 			t.Errorf("NewSector(%+v) gave no error", c)
 		}
 	}
-	if _, err := NewSector(core.Point{Z: 3}, 0, -5, 0, 0); err != nil {
+	if _, err := NewSector(Point{Z: 3}, 0, -5, 0, 0); err != nil {
 		t.Errorf("zero reach and arc with a long aim: %v", err)
 	}
 }
@@ -224,7 +214,7 @@ func TestSectorRectangleAgainstGrid(t *testing.T) {
 		if trial%17 == 0 {
 			reach = 0
 		}
-		apex := core.Point{X: rng.Float32()*2 - 1, Y: rng.Float32()*2 - 1}
+		apex := Point{X: rng.Float32()*2 - 1, Y: rng.Float32()*2 - 1}
 		a := rng.Float64() * 2 * math.Pi
 		s, err := NewSector(apex, float32(math.Cos(a)), float32(math.Sin(a)), reach, arc)
 		if err != nil {
@@ -239,13 +229,13 @@ func TestSectorRectangleAgainstGrid(t *testing.T) {
 		f := Facing{Cos: float32(math.Cos(b)), Sin: float32(math.Sin(b))}
 		got := s.HitsRectangle(cx, cy, hx, hy, f)
 		in, near := false, math.Inf(1)
-		fc, fs := f.axes()
+		fr := f.axes()
 		for i := range n + 1 {
 			for j := range n + 1 {
 				lx := (2*float64(i)/n - 1) * float64(hx)
 				ly := (2*float64(j)/n - 1) * float64(hy)
-				wx, wy := rotate(fc, fs, lx, ly)
-				px, py := float64(cx)+wx, float64(cy)+wy
+				w := rotate(fr, Vector{lx, ly})
+				px, py := float64(cx)+w.X, float64(cy)+w.Y
 				in = in || refInside(&s, px, py)
 				near = math.Min(near, referenceDistance(&s, px, py))
 			}
@@ -268,93 +258,18 @@ func TestSectorRectangleAgainstGrid(t *testing.T) {
 	}
 }
 
-type source struct {
-	parts  map[core.Entity][]Part
-	facing map[core.Entity]Facing
-}
-
-func (s *source) Parts(e core.Entity, buf []Part) ([]Part, Facing) {
-	return append(buf, s.parts[e]...), s.facing[e]
-}
-
-func (s *source) Extent() float32 {
-	var ext float32
-	for _, ps := range s.parts {
-		for _, p := range ps {
-			ext = max(ext, p.Extent())
-		}
+// boxPolygon returns the rectangle as a polygon collider, so hitsPolygon is checked against hitsBox; nil for a degenerate one.
+func boxPolygon(t *testing.T, cx, cy, hx, hy float64, f Facing) *Collider {
+	t.Helper()
+	if hx == 0 || hy == 0 {
+		return nil
 	}
-	return ext
-}
-
-// TestSectorParts checks offsets turned by facing, Near widened by the extent, the agent skipped, and hits in Near order then part order.
-func TestSectorParts(t *testing.T) {
-	var r engine.Registry
-	if err := space.Use(r.Space(), func() core.Space { return &plane{} }); err != nil {
-		t.Fatal(err)
-	}
-	s, err := engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.dot]\n")}}, 1)
+	p, err := NewPolygon([]Vector{{hx, -hy}, {hx, hy}, {-hx, hy}, {-hx, -hy}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dot, _ := content.Lookup[templates.TemplateDefinition](s.Content, "dot")
-	spawn := func(x, y float32) core.Entity {
-		e, err := s.Templates.Spawn(dot, core.Point{X: x, Y: y})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return e
-	}
-	agent, b, a := spawn(0, 0), spawn(1, 0.2), spawn(2.5, 0)
-	var tags [6]core.Entity
-	for i := range tags {
-		tags[i] = spawn(100, 100)
-	}
-	if err := s.Step(core.Input{}); err != nil {
-		t.Fatal(err)
-	}
-	src := &source{
-		parts: map[core.Entity][]Part{
-			agent: {{Entity: tags[0], Radius: 1}},
-			a: {
-				{Entity: tags[1], Radius: 0.3},                       // the centre, beyond reach
-				{Entity: tags[2], X: 0, Y: 1, Radius: 0.1},           // left of a body facing +Y: (1.5, 0)
-				{Entity: tags[3], X: 0, Y: -1, HalfX: 1, HalfY: 0.1}, // right: (3.5, 0), turned to lie along Y
-			},
-			b: {
-				{Entity: tags[4], HalfX: 0.2, HalfY: 0.2},
-				{Entity: tags[5], X: 0, Y: 1.4, Radius: 0.1},
-			},
-		},
-		facing: map[core.Entity]Facing{a: {Cos: 0, Sin: 1}},
-	}
-	c := &rules.Context{Environment: &s.Environment, Agent: agent, Intent: actions.Intent{Aim: core.Point{X: 5}}}
-	var q Query
-	got, err := q.ArcParts(c, src, 1.5, 90, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []Hit{{b, tags[4]}, {a, tags[2]}}
-	if !slices.Equal(got, want) {
-		t.Fatalf("ArcParts = %v, want %v", got, want)
-	}
-	src.parts[a][2].HalfY = 2.1 // across a's facing, so along X: now it reaches back to (1.4, 0)
-	got, _ = q.ArcParts(c, src, 1.5, 90, got[:0])
-	if want := []Hit{{b, tags[4]}, {a, tags[2]}, {a, tags[3]}}; !slices.Equal(got, want) {
-		t.Fatalf("after growing a's rectangle, ArcParts = %v, want %v", got, want)
-	}
-	if got, err := q.ArcParts(c, src, -1, 90, got[:0]); err == nil || len(got) != 0 {
-		t.Fatalf("a negative reach gave %v, %v", got, err)
-	}
-	c.Intent.Aim = core.Point{}
-	if got, err := q.ArcParts(c, src, 1.5, 90, got[:0]); err != nil || len(got) != 0 {
-		t.Fatalf("aiming at the agent's own point gave %v, %v", got, err)
-	}
-	c.Intent.Aim = core.Point{X: 5}
-	got, _ = q.ArcParts(c, src, 1.5, 90, got[:0])
-	if n := testing.AllocsPerRun(100, func() { got, _ = q.ArcParts(c, src, 1.5, 90, got[:0]) }); n != 0 {
-		t.Fatalf("ArcParts allocates %v times once warm", n)
-	}
+	shape, _ := NewPolygonShape(p)
+	return &Collider{Position: Vector{cx, cy}, Facing: f, Shape: shape}
 }
 
 func TestGeometryDoesNotAllocate(t *testing.T) {

@@ -5,7 +5,6 @@ import (
 	"math"
 	"testing"
 
-	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/render/scene"
 	"github.com/hajimehoshi/ebiten/v2"
 )
@@ -35,10 +34,10 @@ func TestFitSrc(t *testing.T) {
 
 func TestAppendQuadWidthSpansDiameter(t *testing.T) {
 	cam := scene.Camera{Scale: 20}
-	sp := scene.Sprite{At: core.Point{X: 1, Y: 2}, Radius: 0.5}
+	sp := scene.Sprite{At: scene.Vector{X: 1, Y: 2}, Radius: 0.5}
 	x, y := cam.ToScreen(sp.At, 200, 100)
 	src := image.Rect(10, 20, 30, 60)
-	vs, is := AppendQuad(make([]ebiten.Vertex, 3), nil, src, x, y, sp.Radius*cam.Scale, 0, 0, 1, White)
+	vs, is := AppendQuad(make([]ebiten.Vertex, 3), nil, src, x, y, sp.Radius*cam.Scale, 0, 0, 1, White, false, false)
 	q := vs[3:]
 	if len(q) != 4 || len(is) != 6 || is[0] != 3 {
 		t.Fatalf("got %d vertices, indices %v", len(q), is)
@@ -64,7 +63,7 @@ func TestAppendQuadDoesNotAllocate(t *testing.T) {
 		vs, is = vs[:0], is[:0]
 		for range 2 {
 			src, _ := FitSrc(img.Bounds(), image.Rectangle{})
-			vs, is = AppendQuad(vs, is, src, 0, 0, 5, 0, 0.6, 0.8, White)
+			vs, is = AppendQuad(vs, is, src, 0, 0, 5, 0, 0.6, 0.8, White, true, true)
 		}
 	}); n != 0 {
 		t.Errorf("sprite quads allocate %v times a frame", n)
@@ -74,7 +73,7 @@ func TestAppendQuadDoesNotAllocate(t *testing.T) {
 func TestAppendQuadRotated(t *testing.T) {
 	sp := scene.Sprite{Angle: math.Pi / 2}
 	sin, cos := sp.SinCos()
-	vs, _ := AppendQuad(nil, nil, image.Rect(0, 0, 4, 2), 100, 50, 20, 10, sin, cos, White)
+	vs, _ := AppendQuad(nil, nil, image.Rect(0, 0, 4, 2), 100, 50, 20, 10, sin, cos, White, false, false)
 	// A quarter turn clockwise on screen takes the top-left corner (-20, -10) to (10, -20) and the top-right (20, -10) to (10, 20).
 	if !near(vs[0].DstX, 110) || !near(vs[0].DstY, 30) || !near(vs[1].DstX, 110) || !near(vs[1].DstY, 70) {
 		t.Errorf("rotated corners (%v,%v) (%v,%v), want (110,30) (110,70)", vs[0].DstX, vs[0].DstY, vs[1].DstX, vs[1].DstY)
@@ -84,5 +83,27 @@ func TestAppendQuadRotated(t *testing.T) {
 	}
 	if s, c := (&scene.Sprite{}).SinCos(); s != 0 || c != 1 {
 		t.Errorf("unrotated sincos = %v, %v", s, c)
+	}
+}
+
+func TestAppendQuadMirrorSwapsSource(t *testing.T) {
+	src := image.Rect(10, 20, 30, 60)
+	for _, c := range []struct {
+		name           string
+		flipX, flipY   bool
+		x0, y0, x1, y1 float32
+	}{
+		{"none", false, false, 10, 20, 30, 60},
+		{"horizontal", true, false, 30, 20, 10, 60},
+		{"vertical", false, true, 10, 60, 30, 20},
+		{"both", true, true, 30, 60, 10, 20},
+	} {
+		vs, _ := AppendQuad(nil, nil, src, 0, 0, 5, 5, 0, 1, White, c.flipX, c.flipY)
+		if vs[0].SrcX != c.x0 || vs[0].SrcY != c.y0 || vs[3].SrcX != c.x1 || vs[3].SrcY != c.y1 {
+			t.Errorf("%s: source corners (%v,%v) (%v,%v)", c.name, vs[0].SrcX, vs[0].SrcY, vs[3].SrcX, vs[3].SrcY)
+		}
+		if vs[0].DstX != -5 || vs[0].DstY != -5 {
+			t.Errorf("%s: destination moved: (%v,%v)", c.name, vs[0].DstX, vs[0].DstY)
+		}
 	}
 }

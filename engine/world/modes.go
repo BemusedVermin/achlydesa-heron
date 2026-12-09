@@ -24,6 +24,9 @@ func (s *Schema) RegisterMode(name string) (core.ModeID, error) {
 	if err := s.init(); err != nil {
 		return 0, err
 	}
+	if err := s.guard.Check(); err != nil {
+		return 0, err
+	}
 	if slices.Contains(s.modes, name) {
 		return 0, fmt.Errorf("engine: mode %q registered twice", name)
 	}

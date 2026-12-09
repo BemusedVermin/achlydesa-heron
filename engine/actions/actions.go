@@ -26,6 +26,7 @@ type Dependencies struct {
 	Log              *world.Log
 	Probe            *probe.Probe
 	Clock            *core.Clock
+	Limits           Limits
 	Fail             func(error) // records an error met during the tick
 }
 
@@ -40,12 +41,13 @@ type Actions struct {
 	free      []uint32
 	wheel     scheduling.Wheel
 	every     scheduling.EveryList // actions in a phase with every effects, in entry order
-	targeting lookup.ByTarget      // live actions whose intent targets an entity, by that entity's ID
+	targeting lookup.ByTarget      // live actions whose intent has an object, by that entity's ID
 	targetBuf []uint32
 	intents   []Intent
 	applying  Intent // the intent a commit starts, so tryStart can take its address without it escaping
 	decided   []core.Entity
 	claims    Claims
+	spare     [][]uint32 // the running lists of despawned agents, for the next Enroll
 }
 
 // New returns the actions of a world; the host runs game functions and must be set with SetHost before the first tick.
@@ -79,9 +81,9 @@ func (a *Actions) SetHost(_ privilege.Token, h Host) { a.host = h }
 // WheelSize returns the timing-wheel entries, including stale ones of interrupted actions.
 func (a *Actions) WheelSize() int { return a.wheel.Len() }
 
-// Start queues starting an intent's action at the next commit, in log order, exactly as for a policy's intent; nothing happens if the agent or the intent's target is gone.
+// Start queues starting an intent's action at the next commit, in log order, exactly as for a policy's intent; nothing happens if the agent or the intent's object is gone.
 func (a *Actions) Start(in Intent) {
-	a.dependencies.Log.Queue(world.Command{Kind: world.CommandStart, Table: in.Action.Kind(), Index: in.Action.ID(), Entity: in.Agent, Other: in.Target, At: in.Aim})
+	a.dependencies.Log.Queue(world.Command{Kind: world.CommandStart, Table: in.Action.Kind(), Index: in.Action.ID(), Entity: in.Agent, Other: in.Object})
 }
 
 // Interrupt queues ending an agent's running instances of an action and releasing their claims.
@@ -94,7 +96,7 @@ func (a *Actions) applyStart(c world.Command) error {
 	if !w.Alive(c.Entity) || !c.Other.IsZero() && !w.Alive(c.Other) {
 		return nil
 	}
-	a.applying = Intent{Agent: c.Entity, Target: c.Other, Action: core.MakeReference[ActionDefinition](privilege.Token{}, c.Table, c.Index), Aim: c.At}
+	a.applying = Intent{Agent: c.Entity, Action: core.MakeReference[ActionDefinition](privilege.Token{}, c.Table, c.Index), Object: c.Other}
 	return a.tryStart(&a.applying)
 }
 
@@ -120,7 +122,14 @@ func (a *Actions) restoreCommand(s world.SavedCommand) (world.Command, error) {
 // Enroll makes an entity an agent with a policy at once, for a commit that builds an entity from a template.
 func (a *Actions) Enroll(_ privilege.Token, e core.Entity, policy uint16, everyTick bool) {
 	world.Put(a.dependencies.WorldController, a.Agents, e, Agent{policy: policy, everyTick: everyTick, due: true})
-	world.Put(a.dependencies.WorldController, a.Running, e, Running{})
+	var list []uint32
+	if n := len(a.spare); n > 0 {
+		list, a.spare = a.spare[n-1], a.spare[:n-1]
+		clear(list)
+	} else {
+		list = make([]uint32, a.dependencies.Limits.RunningActions)
+	}
+	world.Put(a.dependencies.WorldController, a.Running, e, Running{actions: list})
 }
 
 // Mark reports whether this is the first time e is marked during the running action, whose number is action plus one.
@@ -177,7 +186,7 @@ func (r *Running) Actions(a *Actions, buf []core.Reference[ActionDefinition]) []
 // Release ends whichever actions hold a resource about to stop belonging to its owner (world.Releaser).
 func (a *Actions) Release(_ privilege.Token, e core.Entity) { a.interruptHolders(e) }
 
-// Despawn ends every action that holds, runs on or targets an entity about to be removed (world.Despawner).
+// Despawn ends every action that holds, runs on or has as its object an entity about to be removed (world.Despawner).
 func (a *Actions) Despawn(_ privilege.Token, e core.Entity) {
 	w := a.dependencies.World
 	a.interruptHolders(e)
@@ -188,11 +197,15 @@ func (a *Actions) Despawn(_ privilege.Token, e core.Entity) {
 		ids := append(a.targetBuf[:0], l...)
 		slices.Sort(ids) // slot order, as the interrupts always came
 		for _, id := range ids {
-			if in := &a.instances[id]; in.live && in.intent.Target == e {
+			if in := &a.instances[id]; in.live && in.intent.Object == e {
 				a.endAction(id, true)
 			}
 		}
 		a.targetBuf = ids[:0]
+	}
+	if r := a.Running.Get(w, e); r != nil && len(r.actions) == a.dependencies.Limits.RunningActions {
+		a.spare = append(a.spare, r.actions)
+		r.actions = nil
 	}
 }
 
@@ -202,7 +215,7 @@ func (a *Actions) allocate() uint32 {
 		a.free = a.free[:n-1]
 		return id
 	}
-	a.instances = append(a.instances, instance{})
+	a.instances = append(a.instances, instance{world: make([]core.Entity, a.dependencies.Limits.WorldClaims)})
 	return uint32(len(a.instances) - 1)
 }
 
@@ -220,6 +233,9 @@ func DefaultSchedule(a *Actions, buf []core.Entity) []core.Entity {
 func (a *Actions) Decide(_ privilege.Token) {
 	w := a.dependencies.World
 	due := a.host.Schedule(a.decided[:0])
+	if a.host.Halted() {
+		return
+	}
 	active := due[:0]
 	for _, e := range due {
 		ag := a.Agents.Get(w, e)
@@ -237,6 +253,9 @@ func (a *Actions) Decide(_ privilege.Token) {
 		ag.due = false
 		n := len(a.intents)
 		a.intents = a.host.RunPolicy(e, ag.policy, a.intents)
+		if a.host.Halted() {
+			return
+		}
 		for i := n; i < len(a.intents); i++ {
 			if a.intents[i].Agent.IsZero() {
 				a.intents[i].Agent = e
@@ -250,6 +269,9 @@ func (a *Actions) Begin(_ privilege.Token) {
 	w := a.dependencies.World
 	for i := range a.intents {
 		a.dependencies.Fail(a.tryStart(&a.intents[i]))
+		if a.host.Halted() {
+			return
+		}
 	}
 	a.intents = a.intents[:0]
 	for _, e := range a.decided {
@@ -267,7 +289,7 @@ func (a *Actions) tryStart(in *Intent) error {
 	agent := in.Agent
 	run := a.Running.Get(w, agent)
 	def := content.Get(a.dependencies.Content, in.Action)
-	if run == nil || run.count >= 16 || def == nil {
+	if run == nil || int(run.count) >= len(run.actions) || def == nil {
 		return nil
 	}
 	if def.Check.Function != 0 && !a.host.RunCheck(agent, in, def.Check) {
@@ -278,8 +300,11 @@ func (a *Actions) tryStart(in *Intent) error {
 	if def.Claim.Function != 0 {
 		a.host.RunClaim(agent, in, def.Claim, cl)
 	}
-	if len(cl.World) > 4 {
-		return fmt.Errorf("engine: action %q: an action holds at most 4 world resources", a.actionName(in))
+	if a.host.Halted() {
+		return nil
+	}
+	if len(cl.World) > a.dependencies.Limits.WorldClaims {
+		return fmt.Errorf("engine: action %q: an action holds at most %d world resources", a.actionName(in), a.dependencies.Limits.WorldClaims)
 	}
 
 	var own uint64
@@ -315,9 +340,9 @@ func (a *Actions) tryStart(in *Intent) error {
 	inst := &a.instances[id]
 	*inst = instance{
 		live: true, gen: inst.gen, agent: agent, ref: in.Action, def: def, intent: *in,
-		own: own, nworld: uint8(len(cl.World)), marks: inst.marks[:0],
+		own: own, nworld: uint8(len(cl.World)), marks: inst.marks[:0], world: inst.world,
 	}
-	copy(inst.world[:], cl.World)
+	copy(inst.world, cl.World)
 	a.addTargeting(id)
 	run = a.Running.Get(w, agent)
 	run.held |= own
@@ -368,12 +393,18 @@ func (a *Actions) Advance(_ privilege.Token) {
 			continue
 		}
 		a.finishPhase(we.ID)
+		if a.host.Halted() {
+			return
+		}
 	}
 	a.wheel.Done(due)
 	for i, id := range a.every.Compact() {
 		in := &a.instances[id]
 		in.everyIdx = uint32(i)
 		a.host.RunEffects(in.def.Phases[in.phase].Every, in.agent, &in.intent, in.phase, id+1)
+		if a.host.Halted() {
+			return
+		}
 	}
 }
 
@@ -381,13 +412,16 @@ func (a *Actions) finishPhase(id uint32) {
 	for {
 		in := &a.instances[id]
 		a.host.RunEffects(in.def.Phases[in.phase].End, in.agent, &in.intent, in.phase, id+1)
+		if a.host.Halted() {
+			return
+		}
 		a.leaveEvery(id)
 		if int(in.phase)+1 >= len(in.def.Phases) {
 			a.endAction(id, false)
 			return
 		}
 		in.phase++
-		if !a.enterPhase(id) {
+		if !a.enterPhase(id) || a.host.Halted() {
 			a.schedule(id)
 			return
 		}
@@ -401,21 +435,21 @@ func (a *Actions) leaveEvery(id uint32) {
 	}
 }
 
-// addTargeting indexes a started action under its intent's target, so despawn finds it without scanning every slot.
+// addTargeting indexes a started action under its intent's object, so despawn finds it without scanning every slot.
 func (a *Actions) addTargeting(id uint32) {
 	in := &a.instances[id]
-	if in.intent.Target.IsZero() {
+	if in.intent.Object.IsZero() {
 		return
 	}
-	in.targetIdx = a.targeting.Add(in.intent.Target.Raw(privilege.Token{}).ID(), id)
+	in.targetIdx = a.targeting.Add(in.intent.Object.Raw(privilege.Token{}).ID(), id)
 }
 
 func (a *Actions) removeTargeting(id uint32) {
 	in := &a.instances[id]
-	if in.intent.Target.IsZero() {
+	if in.intent.Object.IsZero() {
 		return
 	}
-	a.instances[a.targeting.Remove(in.intent.Target.Raw(privilege.Token{}).ID(), in.targetIdx)].targetIdx = in.targetIdx
+	a.instances[a.targeting.Remove(in.intent.Object.Raw(privilege.Token{}).ID(), in.targetIdx)].targetIdx = in.targetIdx
 }
 
 func (a *Actions) endAction(id uint32, interrupted bool) {

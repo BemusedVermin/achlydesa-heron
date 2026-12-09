@@ -20,6 +20,8 @@ import (
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
+	"github.com/BemusedVermin/achlydesa-heron/physics"
+	"github.com/BemusedVermin/achlydesa-heron/physics/geometry"
 	"github.com/BemusedVermin/achlydesa-heron/render"
 	"github.com/BemusedVermin/achlydesa-heron/render/clock"
 	"github.com/BemusedVermin/achlydesa-heron/render/options"
@@ -38,11 +40,11 @@ var (
 	bodies       = flag.Int("bodies", 500, "number of wandering bodies")
 	arena        = flag.Int("arena", 40, "arena radius in cells")
 	seed         = flag.Uint64("seed", 1, "simulation and placement seed")
-	cellSize     = flag.Float64("cell", 1.5, "hex cell size across flats, in metres")
-	layerSpacing = flag.Float64("layer", 1.5, "vertical distance between hexspace layers, in metres")
+	cellSize     = flag.Float64("cell", 1.5, "hex cell size across flats, in world units")
+	layerSpacing = flag.Float64("layer", 1.5, "vertical distance between hexspace layers, in world units")
 	chunkSize    = flag.Int("chunk", 32, "hexspace chunk size, in cells per side")
 	plain        = flag.Bool("plain", false, "start with plain fills instead of textures (F5 toggles)")
-	scale        = flag.Float64("scale", 12, "starting zoom, in pixels per metre")
+	scale        = flag.Float64("scale", 12, "starting zoom, in pixels per world unit")
 	winW         = flag.Int("w", 1280, "window width in pixels")
 	winH         = flag.Int("h", 800, "window height in pixels")
 )
@@ -100,13 +102,13 @@ func generate(defs *content.Definitions, layer, cq, cr int32, cells []core.Refer
 	}
 }
 
-func wander(c *rules.Context, buf []actions.Intent) []actions.Intent {
-	st := handles.Steer.Get(c.World, c.Agent)
-	if st != nil && ((st.X == 0 && st.Y == 0) || c.Rand.IntN(120) == 0) {
+func wander(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
+	heading := handles.Heading.Get(c.World, c.Agent)
+	if heading != nil && ((heading.X == 0 && heading.Y == 0) || c.Rand.IntN(120) == 0) {
 		a := c.Rand.Float64() * 2 * math.Pi
-		st.X, st.Y = float32(math.Cos(a)), float32(math.Sin(a))
+		heading.X, heading.Y = float32(math.Cos(a)), float32(math.Sin(a))
 	}
-	return buf
+	return buf, nil
 }
 
 func run() error {
@@ -121,7 +123,9 @@ func run() error {
 	config := hexspace.Config{
 		CellSize: float32(*cellSize), LayerSpacing: float32(*layerSpacing), ChunkSize: int32(*chunkSize),
 		Orientation: hexspace.PointyTop, TicksPerSecond: float32(ebiten.TPS()),
+		Physics: physics.DefaultConfig(),
 	}
+	config.Physics.Capacity.Bodies = max(config.Physics.Capacity.Bodies, *bodies)
 	var r engine.Registry
 	var err error
 	if handles, err = hexspace.Register(&r, config, generate); err != nil {
@@ -150,7 +154,7 @@ func run() error {
 	if !ok1 || !ok2 || !ok3 || !ok4 {
 		return errors.New("wander: data is missing floor, rock, stairs or wanderer")
 	}
-	sp, ok := hexspace.From(sim.Space)
+	sp, ok := hexspace.From(sim.Modules)
 	if !ok {
 		return errors.New("wander: the engine's space is not a hexspace")
 	}
@@ -167,10 +171,11 @@ func run() error {
 			continue
 		}
 		x, y := sp.CellCenter(q, r)
-		e, err := sim.Templates.Spawn(tmpl, core.Point{X: x, Y: y})
+		e, err := sim.Templates.Spawn(tmpl)
 		if err != nil {
 			return err
 		}
+		sp.Place(e, geometry.Point{X: x, Y: y})
 		sc.look[e] = n % len(bodySprites)
 		n++
 	}
@@ -183,7 +188,7 @@ func run() error {
 		BodyImage:   sc.bodyImage,
 		TerrainTile: sc.terrainTile,
 	}
-	return ebiten.RunGame(&render.Viewer{
+	return ebiten.RunGame(&render.Viewer[struct{}]{
 		Sim:      sim,
 		Scene:    sc,
 		Camera:   scene.Camera{Scale: float32(*scale)},
@@ -198,7 +203,8 @@ type wanderScene struct {
 	look     map[core.Entity]int // index into bodySprites
 }
 
-func (s *wanderScene) Input(_ *engine.Engine, _ scene.Camera, _, _ int, buf []core.InputAction) []core.InputAction {
+// Input toggles the textures; wander injects no input events.
+func (s *wanderScene) Input(_ *engine.Engine, _ scene.Camera, _, _ int, buf []struct{}) []struct{} {
 	if inpututil.IsKeyJustPressed(texturesKey) {
 		s.textured = !s.textured
 	}

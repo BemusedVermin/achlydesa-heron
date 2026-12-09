@@ -35,13 +35,13 @@ func spawn(t *testing.T, s *engine.Engine, names ...string) []core.Entity {
 		if !ok {
 			t.Fatalf("no template %q", n)
 		}
-		e, err := s.Templates.Spawn(tmpl, core.Point{})
+		e, err := s.Templates.Spawn(tmpl)
 		if err != nil {
 			t.Fatal(err)
 		}
 		out = append(out, e)
 	}
-	if err := s.Step(core.Input{}); err != nil {
+	if err := s.Step(); err != nil {
 		t.Fatal(err)
 	}
 	return out

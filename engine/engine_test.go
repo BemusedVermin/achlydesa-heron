@@ -1,10 +1,11 @@
-package engine_test
+package engine
 
 import (
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -12,13 +13,13 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/BemusedVermin/achlydesa-heron/engine"
 	"github.com/BemusedVermin/achlydesa-heron/engine/actions"
 	"github.com/BemusedVermin/achlydesa-heron/engine/content"
 	"github.com/BemusedVermin/achlydesa-heron/engine/core"
 	"github.com/BemusedVermin/achlydesa-heron/engine/events"
+	"github.com/BemusedVermin/achlydesa-heron/engine/internal/sealing"
+	"github.com/BemusedVermin/achlydesa-heron/engine/module"
 	"github.com/BemusedVermin/achlydesa-heron/engine/rules"
-	"github.com/BemusedVermin/achlydesa-heron/engine/space"
 	"github.com/BemusedVermin/achlydesa-heron/engine/templates"
 	"github.com/BemusedVermin/achlydesa-heron/engine/world"
 )
@@ -40,55 +41,75 @@ type logParameters struct {
 	Msg string `toml:"msg"`
 }
 
+// nudge is an input event.
+type nudge struct {
+	Who   core.Entity
+	Value int32
+}
+
 type toy struct {
-	r       engine.Registry
+	r       Registry
 	hp      world.Table[hp]
 	limb    world.Table[limb]
 	poke    events.Event[poke]
+	nudge   events.Event[nudge]
+	nudged  []string // "source:value" of each nudge a reaction saw, in delivery order
+	seen    int32    // the last nudge's value, as the policy saw it
 	log     []string
 	hits    int
 	want    int
 	swing   core.Reference[actions.ActionDefinition]
-	post    core.Entity // a world resource the "hold" action claims
-	input   core.Input
-	leaked  bool          // a non-policy function saw input
+	post    core.Entity   // a world resource the "hold" action claims
+	last    int32         // the last nudge's value, written by its reaction
+	fail    error         // what the plan policy returns
 	stopped []core.Entity // agents of delivered Interrupted events, in order
 }
 
-// testSpace records where entities were placed and counts its queries.
-type testSpace struct {
-	Placed  map[string]core.Point
-	queries uint64
+// testModule is an attached module that records what it is told and what the test places in it.
+type testModule struct {
+	Placed       map[string]float32
+	queries      uint64
+	binds        int
+	placedAtBind int
+	contentSeen  bool
+	bindErr      error
+	bound        *world.World
+	despawned    []core.Entity
 }
 
-func (sp *testSpace) Place(e core.Entity, p core.Point) {
-	b, _ := e.MarshalJSON()
-	sp.Placed[string(b)] = p
-}
-func (sp *testSpace) At(e core.Entity) (core.Point, bool) {
-	b, _ := e.MarshalJSON()
-	p, ok := sp.Placed[string(b)]
-	return p, ok
-}
-func (sp *testSpace) Snapshot() ([]byte, error) { return json.Marshal(sp) }
-func (sp *testSpace) Restore(data []byte) error { return json.Unmarshal(data, sp) }
-func (sp *testSpace) SpaceQueries() uint64      { return sp.queries }
-func (sp *testSpace) Near(core.Point, float32, []core.Entity) []core.Entity {
-	sp.queries++
-	return nil
-}
-func (sp *testSpace) CellAt(core.Point) core.Cell { sp.queries++; return 0 }
-func (sp *testSpace) Center(core.Cell) core.Point { return core.Point{} }
-func (sp *testSpace) Neighbors(_ core.Cell, buf []core.Step) []core.Step {
-	sp.queries++
-	return buf
-}
-func (sp *testSpace) Distance(core.Point, core.Point) float32 { sp.queries++; return 0 }
-func (sp *testSpace) Visible(core.Point, core.Point) bool     { sp.queries++; return true }
+func newTestModule() *testModule { return &testModule{Placed: map[string]float32{}} }
 
-func mustStep(t *testing.T, s *engine.Engine) {
+func (m *testModule) Place(e core.Entity, x float32) {
+	b, _ := e.MarshalJSON()
+	m.Placed[string(b)] = x
+}
+func (m *testModule) Snapshot() ([]byte, error) { return json.Marshal(m.Placed) }
+func (m *testModule) Restore(data []byte) error { return json.Unmarshal(data, &m.Placed) }
+func (m *testModule) Hash() uint64              { return uint64(len(m.Placed)) }
+func (m *testModule) Despawn(e core.Entity)     { m.despawned = append(m.despawned, e) }
+func (m *testModule) Counters(buf []module.Count) []module.Count {
+	return append(buf, module.Count{Name: "queries", Total: m.queries})
+}
+func (m *testModule) Bind(b module.Binding) error {
+	m.binds++
+	m.placedAtBind = len(m.Placed)
+	m.bound = b.World
+	_, m.contentSeen = content.Lookup[templates.TemplateDefinition](b.Content, "body")
+	return m.bindErr
+}
+
+// carried returns e as engine c's own, the way a game carries an entity over Save and Resume: through its JSON encoding.
+func carried(c *Engine, e core.Entity) core.Entity {
+	var decoded core.Entity
+	if b, err := e.MarshalJSON(); err != nil || decoded.UnmarshalJSON(b) != nil {
+		return core.Entity{}
+	}
+	return c.World.Adopt(decoded)
+}
+
+func mustStep(t *testing.T, s *Engine) {
 	t.Helper()
-	if err := s.Step(core.Input{}); err != nil {
+	if err := s.Step(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -169,18 +190,18 @@ func toyData(actions string) fstest.MapFS {
 	}
 }
 
-func newToy(t *testing.T) (*toy, *engine.Engine, core.Entity) {
+func newToy(t *testing.T) (*toy, *Engine, core.Entity) {
 	t.Helper()
 	return newToyIn(t, nil)
 }
 
-// newToyIn builds the toy with a space function, or no space if it is nil.
-func newToyIn(t *testing.T, newSpace func() core.Space) (*toy, *engine.Engine, core.Entity) {
+// newToyIn builds the toy with a module factory, or no module if it is nil; the module places the body at 3.
+func newToyIn(t *testing.T, newModule func() *testModule, opts ...LoadOption) (*toy, *Engine, core.Entity) {
 	t.Helper()
 	ty := &toy{}
 	r := &ty.r
-	if newSpace != nil {
-		if err := space.Use(r.Space(), newSpace); err != nil {
+	if newModule != nil {
+		if err := module.Register(r.Modules(), "test", newModule); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -194,8 +215,11 @@ func newToyIn(t *testing.T, newSpace func() core.Space) (*toy, *engine.Engine, c
 	if ty.poke, err = events.Register(r.Events(), "poke", func(p poke) core.Entity { return p.Who }); err != nil {
 		t.Fatal(err)
 	}
+	if ty.nudge, err = events.RegisterInput(r.Events(), "nudge", func(n nudge) core.Entity { return n.Who }); err != nil {
+		t.Fatal(err)
+	}
 	// Claims the first free arm, or a busy one so that the claim conflicts.
-	err = rules.Claim(r.Rules(), "one_arm", func(c *rules.Context, _ struct{}, cl *actions.Claims) {
+	err = rules.Claim(r.Rules(), "one_arm", func(c *rules.Context, _ struct{}, cl *actions.Claims) error {
 		var first core.Entity
 		for part := range c.World.Resources(c.Agent) {
 			if first.IsZero() {
@@ -203,78 +227,102 @@ func newToyIn(t *testing.T, newSpace func() core.Space) (*toy, *engine.Engine, c
 			}
 			if c.Actions.Free(part) {
 				cl.Own = append(cl.Own, part)
-				return
+				return nil
 			}
 		}
 		cl.Own = append(cl.Own, first)
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Names a part the agent doesn't have, so the action must not start.
-	if err := rules.Claim(r.Rules(), "missing", func(c *rules.Context, _ struct{}, cl *actions.Claims) { cl.Own = append(cl.Own, core.Entity{}) }); err != nil {
-		t.Fatal(err)
-	}
-	if err := rules.Claim(r.Rules(), "self_claim", func(c *rules.Context, _ struct{}, cl *actions.Claims) { cl.Own = append(cl.Own, c.Agent) }); err != nil {
-		t.Fatal(err)
-	}
-	if err := rules.Claim(r.Rules(), "post", func(c *rules.Context, _ struct{}, cl *actions.Claims) { cl.World = append(cl.World, ty.post) }); err != nil {
-		t.Fatal(err)
-	}
-	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) {
-		ty.leaked = ty.leaked || len(c.Input.Actions) > 0
-		ty.log = append(ty.log, p.Msg)
+	if err := rules.Claim(r.Rules(), "missing", func(c *rules.Context, _ struct{}, cl *actions.Claims) error {
+		cl.Own = append(cl.Own, core.Entity{})
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	err = rules.Effect(r.Rules(), "hit", func(c *rules.Context, _ struct{}) {
+	if err := rules.Claim(r.Rules(), "self_claim", func(c *rules.Context, _ struct{}, cl *actions.Claims) error {
+		cl.Own = append(cl.Own, c.Agent)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rules.Claim(r.Rules(), "post", func(c *rules.Context, _ struct{}, cl *actions.Claims) error {
+		cl.World = append(cl.World, ty.post)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) error {
+		ty.log = append(ty.log, p.Msg)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = rules.Effect(r.Rules(), "hit", func(c *rules.Context, _ struct{}) error {
 		if c.Mark(c.Agent) {
 			ty.hits++
 		}
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = rules.Policy(r.Rules(), "plan", func(c *rules.Context, buf []actions.Intent) []actions.Intent {
-		ty.input = c.Input
+	err = rules.Policy(r.Rules(), "plan", func(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) {
+		ty.seen = ty.last
 		for ; ty.want > 0; ty.want-- {
 			buf = append(buf, actions.Intent{Action: ty.swing})
 		}
-		return buf
+		return buf, ty.fail
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	err = errors.Join(
-		rules.On(r.Rules(), ty.poke, func(c *rules.Context, p poke) {
-			ty.leaked = ty.leaked || len(c.Input.Actions) > 0
-			ty.log = append(ty.log, "r0"+p.Tag)
+		rules.On(r.Rules(), ty.nudge, func(c *rules.Context, n nudge) error {
+			source, _ := c.Events.Source()
+			ty.nudged = append(ty.nudged, fmt.Sprintf("%d:%d", source, n.Value))
+			ty.last = n.Value
+			return nil
 		}, 0),
-		rules.On(r.Rules(), ty.poke, func(c *rules.Context, p poke) { ty.log = append(ty.log, "r5"+p.Tag) }, 5),
-		rules.On(r.Rules(), r.Actions().Interrupted, func(c *rules.Context, i actions.Interrupted) {
+		rules.On(r.Rules(), ty.poke, func(c *rules.Context, p poke) error {
+			ty.log = append(ty.log, "r0"+p.Tag)
+			return nil
+		}, 0),
+		rules.On(r.Rules(), ty.poke, func(c *rules.Context, p poke) error {
+			ty.log = append(ty.log, "r5"+p.Tag)
+			return nil
+		}, 5),
+		rules.On(r.Rules(), r.Actions().Interrupted, func(c *rules.Context, i actions.Interrupted) error {
 			ty.log = append(ty.log, "interrupted")
 			ty.stopped = append(ty.stopped, i.Agent)
+			return nil
 		}, 0),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	s, err := engine.Load(r, toyData(toyActions), 7)
+	s, err := Load(r, toyData(toyActions), 7, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ty.swing, _ = content.Lookup[actions.ActionDefinition](s.Content, "swing")
 	body, _ := content.Lookup[templates.TemplateDefinition](s.Content, "body")
-	e, err := s.Templates.Spawn(body, core.Point{X: 3})
+	e, err := s.Templates.Spawn(body)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if m, ok := module.Find[*testModule](s.Modules); ok {
+		m.Place(e, 3)
 	}
 	mustStep(t, s)
 	return ty, s, e
 }
 
-func running(s *engine.Engine, e core.Entity) int {
+func running(s *Engine, e core.Entity) int {
 	return len(s.Actions.Running.Get(s.World, e).Actions(s.Actions, nil))
 }
 
@@ -315,28 +363,31 @@ func TestClaimsPhasesAndEvery(t *testing.T) {
 }
 
 func TestTickCounters(t *testing.T) {
-	ty, s, body := newToyIn(t, func() core.Space { return &testSpace{Placed: map[string]core.Point{}} })
-	check := func(want engine.Counters) {
+	ty, s, body := newToyIn(t, newTestModule)
+	check := func(want Counters) {
 		t.Helper()
 		if got := s.Probe.Counters(); got != want {
 			t.Fatalf("tick %d counters %+v, want %+v", s.Tick()-1, got, want)
 		}
 	}
-	check(engine.Counters{}) // tick 0: placing the body and its two arms is not a query
+	check(Counters{})
 	ty.want = 2
-	s.Space.Instance().Near(core.Point{}, 1, nil)
-	s.Space.Instance().Visible(core.Point{}, core.Point{X: 1})
+	m, _ := module.Find[*testModule](s.Modules)
+	m.queries += 2
 	mustStep(t, s)
-	check(engine.Counters{ActionsStarted: 2, WheelSize: 2, SpaceQueries: 2})
+	check(Counters{ActionsStarted: 2, WheelSize: 2})
+	if got := s.Probe.ModuleCounters(nil); !slices.Equal(got, []ModuleCount{{Module: "test", Name: "queries", Count: 2}}) {
+		t.Fatalf("module counters %+v, want 2 queries", got)
+	}
 	mustStep(t, s)
 	mustStep(t, s)
-	check(engine.Counters{WheelSize: 2}) // tick 3: both moved through the 0-tick phase into phase 2
+	check(Counters{WheelSize: 2}) // tick 3: both moved through the 0-tick phase into phase 2
 	s.Actions.Interrupt(body, ty.swing)
 	mustStep(t, s)
-	check(engine.Counters{ActionsEnded: 2, WheelSize: 2}) // stale entries stay until their bucket comes up
+	check(Counters{ActionsEnded: 2, WheelSize: 2}) // stale entries stay until their bucket comes up
 	mustStep(t, s)
 	mustStep(t, s)
-	check(engine.Counters{})
+	check(Counters{})
 }
 
 func TestDespawnedResourceInterruptsHolder(t *testing.T) {
@@ -366,8 +417,8 @@ func TestDespawnCascadesToOwnResources(t *testing.T) {
 	for arm := range s.World.Resources(body) {
 		arms = append(arms, arm)
 	}
-	sub, _ := s.Templates.Spawn(armT, core.Point{})
-	ty.post, _ = s.Templates.Spawn(armT, core.Point{})
+	sub, _ := s.Templates.Spawn(armT)
+	ty.post, _ = s.Templates.Spawn(armT)
 	s.World.ResourceOf.Relate(s.World, sub, arms[1])
 	hold, _ := content.Lookup[actions.ActionDefinition](s.Content, "hold")
 	s.Actions.Start(actions.Intent{Agent: body, Action: hold})
@@ -381,7 +432,7 @@ func TestDespawnCascadesToOwnResources(t *testing.T) {
 		if s.World.Alive(e) {
 			t.Fatalf("%v outlived its owner's despawn", e)
 		}
-		if engine.OwnedCount(s, e) > 0 {
+		if len(s.worldController.OwnedBy(e)) > 0 {
 			t.Fatalf("%v kept its resource list", e)
 		}
 	}
@@ -431,62 +482,84 @@ func TestReloadKeepsRunningDefinition(t *testing.T) {
 }
 
 func TestLoadErrorsNameFileAndLine(t *testing.T) {
-	var r engine.Registry
+	var r Registry
 	if _, err := world.Component[hp](r.World(), "hp"); err != nil {
 		t.Fatal(err)
 	}
-	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) {}); err != nil {
+	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	_, err := engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n\n[[action.x.phase]]\nticks = 1\ntcks = 2\n")}}, 1)
+	_, err := Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n\n[[action.x.phase]]\nticks = 1\ntcks = 2\n")}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "a.toml:5") {
 		t.Fatalf("unknown field error %v, want it at a.toml:5", err)
 	}
-	_, err = engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n[[action.x.phase]]\nstart = [ { use = \"nope\" } ]\n")}}, 1)
+	_, err = Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n[[action.x.phase]]\nstart = [ { use = \"nope\" } ]\n")}}, 1)
 	if err == nil || !strings.Contains(err.Error(), `unknown effect "nope"`) {
 		t.Fatalf("unknown name error %v", err)
 	}
-	_, err = engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n[[action.x.phase]]\nticks = 1\n\n[action.y]\n")}}, 1)
+	_, err = Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[action.x]\n[[action.x.phase]]\nticks = 1\n\n[action.y]\n")}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "a.toml:5") || !strings.Contains(err.Error(), "no phases") {
 		t.Fatalf("phaseless action error %v, want it at a.toml:5", err)
 	}
-	_, err = engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.x]\n\n[[template.x.trigger]]\non = \"interrupted\"\n")}}, 1)
+	_, err = Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.x]\n\n[[template.x.trigger]]\non = \"interrupted\"\n")}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "t.toml") || !strings.Contains(err.Error(), "line 3") {
 		t.Fatalf("unnamed trigger error %v, want it at t.toml line 3", err)
 	}
-	_, err = engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[template.t]\nhp = 1\nbogus = 2\n")}}, 1)
+	_, err = Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[template.t]\nhp = 1\nbogus = 2\n")}}, 1)
 	if err == nil || !strings.HasPrefix(err.Error(), `a.toml:3: template "t": unknown component "bogus"`) {
 		t.Fatalf("unknown component error %v, want it at a.toml:3", err)
 	}
 	many := "[template.y]\n\n[template.x]\n" + strings.Repeat("[[template.x.child]]\ntemplate = \"y\"\nrelate = \"resource_of\"\n", 65)
-	_, err = engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte(many)}}, 1)
+	_, err = Load(&r, fstest.MapFS{"t.toml": {Data: []byte(many)}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "t.toml:196: ") || !strings.Contains(err.Error(), "65 children") {
 		t.Fatalf("too many own resources error %v, want it at the 65th child, t.toml:196", err)
 	}
 }
 
 func TestOnForeignEventsErrors(t *testing.T) {
-	var a, b engine.Registry
+	var a, b Registry
 	ev, err := events.Register(a.Events(), "poke", func(p poke) core.Entity { return p.Who })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rules.On(b.Rules(), ev, func(*rules.Context, poke) {}, 0); err == nil {
+	if err := rules.On(b.Rules(), ev, func(*rules.Context, poke) error { return nil }, 0); err == nil {
 		t.Fatal("On accepted an events handle from another registry")
 	}
-	if err := rules.On(b.Rules(), events.Event[poke]{}, func(*rules.Context, poke) {}, 0); err == nil {
+	if err := rules.On(b.Rules(), events.Event[poke]{}, func(*rules.Context, poke) error { return nil }, 0); err == nil {
 		t.Fatal("On accepted a zero events handle")
+	}
+}
+
+func TestEntityOfAnotherEngineIsRefused(t *testing.T) {
+	ty, s, body := newToy(t)
+	other, err := Load(&ty.r, toyData(toyActions), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template, _ := content.Lookup[templates.TemplateDefinition](other.Content, "body")
+	if _, err := other.Templates.Spawn(template); err != nil {
+		t.Fatal(err)
+	}
+	mustStep(t, other)
+	if own := carried(other, body); !other.World.Alive(own) || own == body {
+		t.Fatal("the other engine has no entity of the same ID and generation to alias")
+	}
+	if other.World.Alive(body) || other.Actions.Agents.Has(other.World, body) || !other.World.Adopt(body).IsZero() {
+		t.Fatal("an engine accepted an entity of another engine")
+	}
+	if !s.World.Alive(body) || s.World.Adopt(body) != body {
+		t.Fatal("an engine refused its own entity")
 	}
 }
 
 func TestResourcesAfterUnrelateAndResume(t *testing.T) {
 	ty, s, body := newToy(t)
-	resume := func() *engine.Engine {
+	resume := func() *Engine {
 		var buf bytes.Buffer
 		if err := s.Save(&buf); err != nil {
 			t.Fatal(err)
 		}
-		c, err := engine.Resume(&ty.r, toyData(toyActions), &buf)
+		c, err := Resume(&ty.r, toyData(toyActions), &buf)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -500,10 +573,10 @@ func TestResourcesAfterUnrelateAndResume(t *testing.T) {
 		s.World.ResourceOf.Unrelate(s.World, arm)
 	}
 	mustStep(t, s)
-	list := func(s *engine.Engine) []core.Entity {
+	list := func(c *Engine) []core.Entity {
 		var got []core.Entity
-		for r := range s.World.Resources(body) {
-			got = append(got, r)
+		for r := range c.World.Resources(carried(c, body)) {
+			got = append(got, carried(s, r))
 		}
 		return got
 	}
@@ -532,10 +605,10 @@ func TestResourcesAfterUnrelateAndResume(t *testing.T) {
 func TestResourcesOrderMatchesSwapRemove(t *testing.T) {
 	_, s, _ := newToy(t)
 	arm, _ := content.Lookup[templates.TemplateDefinition](s.Content, "arm")
-	owner, _ := s.Templates.Spawn(arm, core.Point{})
+	owner, _ := s.Templates.Spawn(arm)
 	var parts []core.Entity
 	for range 4 {
-		p, _ := s.Templates.Spawn(arm, core.Point{})
+		p, _ := s.Templates.Spawn(arm)
 		s.World.ResourceOf.Relate(s.World, p, owner)
 		parts = append(parts, p)
 	}
@@ -554,8 +627,8 @@ func TestResourcesOrderMatchesSwapRemove(t *testing.T) {
 func TestResourcesOfNonAgent(t *testing.T) {
 	_, s, _ := newToy(t)
 	arm, _ := content.Lookup[templates.TemplateDefinition](s.Content, "arm")
-	owner, _ := s.Templates.Spawn(arm, core.Point{})
-	part, _ := s.Templates.Spawn(arm, core.Point{})
+	owner, _ := s.Templates.Spawn(arm)
+	part, _ := s.Templates.Spawn(arm)
 	s.World.ResourceOf.Relate(s.World, part, owner)
 	mustStep(t, s)
 	var got []core.Entity
@@ -579,7 +652,7 @@ func TestInvalidUseReturnsErrors(t *testing.T) {
 	ty, s, body := newToy(t)
 	ty.swing, _ = content.Lookup[actions.ActionDefinition](s.Content, "bad")
 	ty.want = 1
-	if err := s.Step(core.Input{}); err == nil || !strings.Contains(err.Error(), "not the agent's resource") {
+	if err := s.Step(); err == nil || !strings.Contains(err.Error(), "not the agent's resource") {
 		t.Fatalf("invalid claim gave %v", err)
 	}
 	if n := running(s, body); n != 0 {
@@ -590,18 +663,25 @@ func TestInvalidUseReturnsErrors(t *testing.T) {
 	}
 }
 
-func TestInputReachesOnlyPolicy(t *testing.T) {
+func TestInputDeliveredBySourceBeforeSystems(t *testing.T) {
 	ty, s, body := newToy(t)
-	ty.want = 1
-	ty.poke.Emit(s.Events, poke{Who: body})
-	if err := s.Step(core.Input{Actions: []core.InputAction{{Action: 3}}}); err != nil {
-		t.Fatal(err)
+	for _, in := range []struct {
+		source Source
+		value  int32
+	}{{2, 1}, {1, 2}, {2, 3}} {
+		if err := Inject(s, in.source, ty.nudge, nudge{Who: body, Value: in.value}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if len(ty.input.Actions) != 1 || ty.input.Actions[0].Action != 3 {
-		t.Fatalf("policy saw input %v", ty.input)
+	if err := Inject(s, 0, ty.poke, poke{}); err == nil {
+		t.Fatal("injected an event not registered as input")
 	}
-	if len(ty.log) == 0 || ty.leaked {
-		t.Fatalf("effects, triggers or reactions saw input (log %v)", ty.log)
+	mustStep(t, s)
+	if want := []string{"1:2", "2:1", "2:3"}; !slices.Equal(ty.nudged, want) || ty.seen != 3 {
+		t.Fatalf("delivered %v, policy saw %d; want %v and the last value the same tick", ty.nudged, ty.seen, want)
+	}
+	if _, err := events.RegisterInput(ty.r.Events(), "list", func(struct{ L []int }) core.Entity { return core.Entity{} }); err == nil {
+		t.Fatal("an input event holding a slice registered")
 	}
 }
 
@@ -611,72 +691,72 @@ func TestOldSaveFormatRejected(t *testing.T) {
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	old := strings.Replace(buf.String(), `"Format":3`, `"Format":2`, 1)
-	_, err := engine.Resume(&ty.r, toyData(toyActions), strings.NewReader(old))
-	if err == nil || !strings.Contains(err.Error(), "format 2") || !strings.Contains(err.Error(), "want 3") {
+	old := strings.Replace(buf.String(), `"Format":5`, `"Format":4`, 1)
+	_, err := Resume(&ty.r, toyData(toyActions), strings.NewReader(old))
+	if err == nil || !strings.Contains(err.Error(), "format 4") || !strings.Contains(err.Error(), "want 5") {
 		t.Fatalf("old save gave %v", err)
 	}
 }
 
 func TestSharedInlineTriggerName(t *testing.T) {
-	var r engine.Registry
+	var r Registry
 	if _, err := events.Register(r.Events(), "poke", func(p poke) core.Entity { return p.Who }); err != nil {
 		t.Fatal(err)
 	}
-	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) {}); err != nil {
+	if err := rules.Effect(r.Rules(), "log", func(c *rules.Context, p logParameters) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	tmpl := func(name string, priority int) string {
 		return fmt.Sprintf("[template.%s]\n\n[[template.%s.trigger]]\nname = \"shared\"\non = \"poke\"\npriority = %d\nrun = [ { use = \"log\", msg = \"x\" } ]\n", name, name, priority)
 	}
-	s, err := engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte(tmpl("a", 1))}, "b.toml": {Data: []byte(tmpl("b", 1))}}, 1)
+	s, err := Load(&r, fstest.MapFS{"a.toml": {Data: []byte(tmpl("a", 1))}, "b.toml": {Data: []byte(tmpl("b", 1))}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Both templates name one trigger definition, so spawning either attaches the same one.
 	for _, name := range []string{"a", "b"} {
 		ref, _ := content.Lookup[templates.TemplateDefinition](s.Content, name)
-		e, _ := s.Templates.Spawn(ref, core.Point{})
+		e, _ := s.Templates.Spawn(ref)
 		mustStep(t, s)
 		got := s.Actions.Triggers.Get(s.World, e).All(nil)
 		if len(got) != 1 || content.Name(s.Content, got[0]) != "shared" {
 			t.Fatalf("template %s attached %v", name, got)
 		}
 	}
-	_, err = engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte(tmpl("a", 1))}, "b.toml": {Data: []byte(tmpl("b", 2))}}, 1)
+	_, err = Load(&r, fstest.MapFS{"a.toml": {Data: []byte(tmpl("a", 1))}, "b.toml": {Data: []byte(tmpl("b", 2))}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "b.toml") || !strings.Contains(err.Error(), "line 3") {
 		t.Fatalf("conflicting shared trigger gave %v, want it at b.toml line 3", err)
 	}
 }
 
 func TestInlineTriggerListedTwice(t *testing.T) {
-	var r engine.Registry
+	var r Registry
 	if _, err := events.Register(r.Events(), "poke", func(p poke) core.Entity { return p.Who }); err != nil {
 		t.Fatal(err)
 	}
 	trig := "\n[[template.a.trigger]]\nname = \"dup\"\non = \"poke\"\n"
-	_, err := engine.Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[template.a]\n" + trig + trig)}}, 1)
+	_, err := Load(&r, fstest.MapFS{"a.toml": {Data: []byte("[template.a]\n" + trig + trig)}}, 1)
 	if err == nil || !strings.Contains(err.Error(), "a.toml") || !strings.Contains(err.Error(), "line 7") {
 		t.Fatalf("repeated inline trigger gave %v, want it at a.toml line 7", err)
 	}
 }
 
 func TestSystemReservedName(t *testing.T) {
-	var r engine.Registry
-	noop := func(*rules.Environment, *rand.Rand) {}
+	var r Registry
+	noop := func(*rules.Environment, *rand.Rand) error { return nil }
 	if err := rules.System(r.Rules(), "commit", actions.Decide, nil, noop); err == nil {
 		t.Fatal("system named commit registered without error")
 	}
-	if err := rules.Effect(r.Rules(), "begin", func(*rules.Context, struct{}) {}); err == nil {
+	if err := rules.Effect(r.Rules(), "begin", func(*rules.Context, struct{}) error { return nil }); err == nil {
 		t.Fatal("effect named begin registered without error")
 	}
 	if err := rules.System(r.Rules(), "move", actions.Decide, nil, noop); err != nil {
 		t.Fatal(err)
 	}
-	if err := rules.Effect(r.Rules(), "move", func(*rules.Context, struct{}) {}); err == nil {
+	if err := rules.Effect(r.Rules(), "move", func(*rules.Context, struct{}) error { return nil }); err == nil {
 		t.Fatal("effect sharing a system's name registered without error")
 	}
-	if err := rules.Check(r.Rules(), "near", func(*rules.Context, struct{}) bool { return true }); err != nil {
+	if err := rules.Check(r.Rules(), "near", func(*rules.Context, struct{}) (bool, error) { return true, nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := rules.System(r.Rules(), "near", actions.Decide, nil, noop); err == nil {
@@ -685,7 +765,7 @@ func TestSystemReservedName(t *testing.T) {
 }
 
 func TestUnsaveableComponentRejected(t *testing.T) {
-	var r engine.Registry
+	var r Registry
 	if _, err := world.Component[struct{ M map[string]int }](r.World(), "bag"); err == nil {
 		t.Fatal("component with a map field registered without error")
 	}
@@ -695,66 +775,118 @@ func TestUnsaveableComponentRejected(t *testing.T) {
 }
 
 func TestUnsaveableEventRejected(t *testing.T) {
-	var r engine.Registry
+	var r Registry
 	if _, err := events.Register(r.Events(), "bag", func(struct{ M map[string]int }) core.Entity { return core.Entity{} }); err == nil {
 		t.Fatal("event with a map field registered without error")
 	}
 }
 
 func TestInputHistoryKeepsLastTicks(t *testing.T) {
-	var r engine.Registry
-	s, err := engine.Load(&r, fstest.MapFS{}, 1, engine.InputHistory(3))
+	var r Registry
+	input, err := events.RegisterInput(r.Events(), "nudge", func(n nudge) core.Entity { return n.Who })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(&r, fstest.MapFS{}, 1, InputHistory(3))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range 5 {
-		if err := s.Step(core.Input{Actions: []core.InputAction{{Action: uint16(i)}}}); err != nil {
+		if err := Inject(s, 7, input, nudge{Value: int32(i)}); err != nil {
 			t.Fatal(err)
 		}
+		mustStep(t, s)
+	}
+	inputs := func(s *Engine) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := s.Save(&buf); err != nil {
+			t.Fatal(err)
+		}
+		var f struct{ Inputs json.RawMessage }
+		if err := json.Unmarshal(buf.Bytes(), &f); err != nil {
+			t.Fatal(err)
+		}
+		return string(f.Inputs)
+	}
+	got := inputs(s)
+	if want := `[[{"S":7,"T":"nudge","V":[[0,0],2]}],[{"S":7,"T":"nudge","V":[[0,0],3]}],[{"S":7,"T":"nudge","V":[[0,0],4]}]]`; got != want {
+		t.Fatalf("saved input %s, want the last three ticks %s", got, want)
 	}
 	var buf bytes.Buffer
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	var f struct{ Inputs []core.Input }
-	if err := json.Unmarshal(buf.Bytes(), &f); err != nil {
+	c, err := Resume(&r, fstest.MapFS{}, &buf, InputHistory(3))
+	if err != nil {
 		t.Fatal(err)
 	}
-	var got []uint16
-	for _, in := range f.Inputs {
-		got = append(got, in.Actions[0].Action)
-	}
-	if !slices.Equal(got, []uint16{2, 3, 4}) {
-		t.Fatalf("saved input of ticks %v, want the last three: [2 3 4]", got)
+	if again := inputs(c); again != got {
+		t.Fatalf("resumed input %s, want %s", again, got)
 	}
 }
 
-func TestChildrenPlacedAndSpaceResumed(t *testing.T) {
-	sp := &testSpace{Placed: map[string]core.Point{}}
-	ty, s, _ := newToyIn(t, func() core.Space { return sp })
-	if len(sp.Placed) != 3 {
-		t.Fatalf("placed %d entities, want the body and its two arms", len(sp.Placed))
-	}
-	for _, p := range sp.Placed {
-		if p.X != 3 {
-			t.Fatalf("placed at %v, want the spawn point", p)
-		}
+func TestModuleResumedAndBoundOnce(t *testing.T) {
+	ty, s, _ := newToyIn(t, newTestModule)
+	m, _ := module.Find[*testModule](s.Modules)
+	if m.binds != 1 || m.placedAtBind != 0 || !m.contentSeen || m.bound != s.World || len(m.Placed) != 1 {
+		t.Fatalf("after Load: %d binds, %d placed at bind, content seen %v, %d placed", m.binds, m.placedAtBind, m.contentSeen, len(m.Placed))
 	}
 	var buf bytes.Buffer
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	sp.Placed = map[string]core.Point{}
-	if _, err := engine.Resume(&ty.r, toyData(toyActions), &buf); err != nil {
+	save := buf.Bytes()
+	c, err := Resume(&ty.r, toyData(toyActions), bytes.NewReader(save))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sp.Placed) != 3 {
-		t.Fatalf("restored %d placed entities, want 3", len(sp.Placed))
+	mc, _ := module.Find[*testModule](c.Modules)
+	if mc == m || mc.binds != 1 || mc.placedAtBind != 1 || c.Hash() != s.Hash() {
+		t.Fatalf("after Resume: shared %v, %d binds, %d placed at bind, hash matches %v", mc == m, mc.binds, mc.placedAtBind, c.Hash() == s.Hash())
+	}
+	m.Place(core.Entity{}, 1)
+	if c.Hash() == s.Hash() {
+		t.Fatal("the module's hash is not in the engine's")
+	}
+	bad := strings.Replace(string(save), `"Name":"test"`, `"Name":"gone"`, 1)
+	if _, err := Resume(&ty.r, toyData(toyActions), strings.NewReader(bad)); err == nil || !strings.Contains(err.Error(), `"test"`) {
+		t.Fatalf("a save without the module gave %v", err)
 	}
 }
+
+func TestModuleRegistration(t *testing.T) {
+	var r Registry
+	if err := module.Register(r.Modules(), "a", newTestModule); err != nil {
+		t.Fatal(err)
+	}
+	if module.Register(r.Modules(), "a", func() *bindFailure { return nil }) == nil || module.Register(r.Modules(), "b", newTestModule) == nil {
+		t.Fatal("a repeated module name or instance type registered")
+	}
+	if err := module.Register(r.Modules(), "b", func() *bindFailure { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(&r, fstest.MapFS{}, 1); err == nil || !strings.Contains(err.Error(), "no instance") {
+		t.Fatalf("a factory returning nil gave %v", err)
+	}
+	var other Registry
+	if err := module.Register(other.Modules(), "b", func() *bindFailure { return &bindFailure{} }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(&other, fstest.MapFS{}, 1); err == nil || !strings.Contains(err.Error(), "no terrain") {
+		t.Fatalf("Load returned %v, want the Bind error", err)
+	}
+}
+
+// bindFailure is a module whose Bind fails.
+type bindFailure struct{}
+
+func (*bindFailure) Snapshot() ([]byte, error) { return nil, nil }
+func (*bindFailure) Restore([]byte) error      { return nil }
+func (*bindFailure) Bind(module.Binding) error { return errors.New("no terrain") }
 
 func TestDeterminismAndResume(t *testing.T) {
-	run := func() (*toy, *engine.Engine) {
+	run := func() (*toy, *Engine) {
 		ty, s, _ := newToy(t)
 		ty.want = 2
 		mustStep(t, s)
@@ -771,7 +903,7 @@ func TestDeterminismAndResume(t *testing.T) {
 	if err := a.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	c, err := engine.Resume(&ty.r, toyData(toyActions), &buf)
+	c, err := Resume(&ty.r, toyData(toyActions), &buf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,124 +949,17 @@ func TestInspectListsComponentsRelationsAndNames(t *testing.T) {
 	}
 }
 
-// bindSpace is a testSpace that records its Bind calls.
-type bindSpace struct {
-	*testSpace
-	binds       int
-	placed      int  // entities placed when Bind last ran
-	contentSeen bool // whether Bind could look up a definition
-	err         error
-}
-
-func (sp *bindSpace) Bind(b space.Binding) error {
-	sp.binds++
-	sp.placed = len(sp.Placed)
-	_, sp.contentSeen = content.Lookup[templates.TemplateDefinition](b.Content, "body")
-	return sp.err
-}
-
-func TestSpaceBindOnceBeforePlace(t *testing.T) {
-	sp := &bindSpace{testSpace: &testSpace{Placed: map[string]core.Point{}}}
-	ty, s, _ := newToyIn(t, func() core.Space { return sp })
-	if sp.binds != 1 || sp.placed != 0 || !sp.contentSeen || len(sp.Placed) != 3 {
-		t.Fatalf("after Load: %d binds, %d placed at bind, content seen %v, %d placed", sp.binds, sp.placed, sp.contentSeen, len(sp.Placed))
-	}
-	var buf bytes.Buffer
-	if err := s.Save(&buf); err != nil {
-		t.Fatal(err)
-	}
-	save := buf.Bytes()
-	sp.Placed = map[string]core.Point{}
-	if _, err := engine.Resume(&ty.r, toyData(toyActions), bytes.NewReader(save)); err != nil || sp.binds != 2 || sp.placed != 3 {
-		t.Fatalf("after Resume: %v, %d binds, %d placed at bind, want the restored 3", err, sp.binds, sp.placed)
-	}
-	sp.err = errors.New("no terrain")
-	if _, err := engine.Resume(&ty.r, toyData(toyActions), bytes.NewReader(save)); !errors.Is(err, sp.err) {
-		t.Fatalf("Resume returned %v, want the Bind error", err)
-	}
-}
-
-// listSpace is a testSpace that also records its world and the entities it forgets.
-type listSpace struct {
-	*testSpace
-	bound  *world.World
-	forgot []core.Entity
-}
-
-func newListSpace() core.Space {
-	return &listSpace{testSpace: &testSpace{Placed: map[string]core.Point{}}}
-}
-
-func (sp *listSpace) Bind(b space.Binding) error { sp.bound = b.World; return nil }
-func (sp *listSpace) Forget(e core.Entity)       { sp.forgot = append(sp.forgot, e) }
-func (sp *listSpace) Hash() uint64               { return uint64(len(sp.Placed)) }
-
-func TestEnginesFromOneRegistryOwnTheirSpaces(t *testing.T) {
-	ty, a, _ := newToyIn(t, newListSpace)
-	b, err := engine.Load(&ty.r, toyData(toyActions), 7)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spa, _ := space.As[*listSpace](a.Space)
-	spb, _ := space.As[*listSpace](b.Space)
-	if spa == spb || spa.bound != a.World || spb.bound != b.World || len(spa.Placed) != 3 || len(spb.Placed) != 0 {
-		t.Fatalf("spaces shared or misbound: %d and %d placed", len(spa.Placed), len(spb.Placed))
-	}
-	var save bytes.Buffer
-	if err := a.Save(&save); err != nil {
-		t.Fatal(err)
-	}
-	c, err := engine.Resume(&ty.r, toyData(toyActions), &save)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spc, _ := space.As[*listSpace](c.Space)
-	body, _ := content.Lookup[templates.TemplateDefinition](b.Content, "body")
-	if _, err := b.Templates.Spawn(body, core.Point{}); err != nil {
-		t.Fatal(err)
-	}
-	mustStep(t, b)
-	mustStep(t, a)
-	mustStep(t, c)
-	if spc == spa || spc.bound != c.World || len(spa.Placed) != 3 || len(spb.Placed) != 3 || len(spc.Placed) != 3 || a.Hash() != c.Hash() {
-		t.Fatalf("placed %d, %d, %d; resumed hash matches %v", len(spa.Placed), len(spb.Placed), len(spc.Placed), a.Hash() == c.Hash())
-	}
-}
-
-func TestSpaceForgetsDespawnsInCascadeOrder(t *testing.T) {
-	_, s, body := newToyIn(t, newListSpace)
-	sp, _ := space.As[*listSpace](s.Space)
+func TestModuleToldOfDespawnsInCascadeOrder(t *testing.T) {
+	_, s, body := newToyIn(t, newTestModule)
+	m, _ := module.Find[*testModule](s.Modules)
 	want := append(slices.Collect(s.World.Resources(body)), body)
 	s.World.Despawn(body)
-	if len(sp.forgot) != 0 {
-		t.Fatal("forgot before the commit")
+	if len(m.despawned) != 0 {
+		t.Fatal("told before the commit")
 	}
 	mustStep(t, s)
-	if !slices.Equal(sp.forgot, want) {
-		t.Fatalf("forgot %v, want %v", sp.forgot, want)
-	}
-}
-
-func TestTemplatePlaceFalse(t *testing.T) {
-	_, s, _ := newToyIn(t, newListSpace)
-	sp, _ := space.As[*listSpace](s.Space)
-	data := toyData(toyActions)
-	data["ghost.toml"] = &fstest.MapFile{Data: []byte("[template.ghost]\nplace = false\n\n[[template.ghost.child]]\ntemplate = \"arm\"\n")}
-	if err := s.Reload(data); err != nil {
-		t.Fatal(err)
-	}
-	ghost, _ := content.Lookup[templates.TemplateDefinition](s.Content, "ghost")
-	g, err := s.Templates.Spawn(ghost, core.Point{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mustStep(t, s)
-	if _, placed := sp.At(g); placed || len(sp.Placed) != 4 {
-		t.Fatalf("ghost placed %v, %d placed, want only its arm added", placed, len(sp.Placed))
-	}
-	data["ghost.toml"] = &fstest.MapFile{Data: []byte("[template.ghost]\nplace = 1\n")}
-	if err := s.Reload(data); err == nil {
-		t.Fatal("place = 1 loaded")
+	if !slices.Equal(m.despawned, want) {
+		t.Fatalf("told of %v, want %v", m.despawned, want)
 	}
 }
 
@@ -951,20 +976,20 @@ func TestDefaultScheduleAndDue(t *testing.T) {
 }
 
 func TestPolicyModesGateAgents(t *testing.T) {
-	var r engine.Registry
+	var r Registry
 	explore, err1 := r.World().RegisterMode("explore")
 	combat, err2 := r.World().RegisterMode("combat")
 	calls := 0
-	err3 := rules.Policy(r.Rules(), "fight", func(c *rules.Context, buf []actions.Intent) []actions.Intent { calls++; return buf }, combat)
+	err3 := rules.Policy(r.Rules(), "fight", func(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) { calls++; return buf, nil }, combat)
 	if err := errors.Join(err1, err2, err3); err != nil {
 		t.Fatal(err)
 	}
-	s, err := engine.Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.foe]\npolicy = \"fight\"\n")}}, 1)
+	s, err := Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.foe]\npolicy = \"fight\"\n")}}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	foe, _ := content.Lookup[templates.TemplateDefinition](s.Content, "foe")
-	e, _ := s.Templates.Spawn(foe, core.Point{})
+	e, _ := s.Templates.Spawn(foe)
 	mustStep(t, s)
 	mustStep(t, s)
 	if calls != 0 || s.Modes.Current() != explore || !s.Actions.Agents.Get(s.World, e).Due() {
@@ -978,25 +1003,54 @@ func TestPolicyModesGateAgents(t *testing.T) {
 	}
 }
 
-func TestSpaceHashAndClock(t *testing.T) {
-	_, s, _ := newToyIn(t, newListSpace)
-	if h, ok := s.Space.Hash(); !ok || h != 3 {
-		t.Fatalf("space hash %d, %v", h, ok)
-	}
-	var r engine.Registry
+func TestClock(t *testing.T) {
+	var r Registry
 	var now int64
-	plain, err := engine.Load(&r, fstest.MapFS{}, 1, engine.Clock(func() int64 { now += 1000; return now }))
+	plain, err := Load(&r, fstest.MapFS{}, 1, Clock(func() int64 { now += 1000; return now }))
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustStep(t, plain)
-	if _, ok := plain.Space.Hash(); ok || plain.Probe.Timings(nil)[0].Time != time.Microsecond {
+	if plain.Probe.Timings(nil)[0].Time != time.Microsecond {
 		t.Fatalf("timings %v from a 1 µs clock", plain.Probe.Timings(nil))
 	}
 }
 
-// apply runs the queued commands outside a tick and returns the errors they met.
-func apply(s *engine.Engine) []error { return engine.ApplyCommands(s) }
+func TestLimits(t *testing.T) {
+	for _, bad := range []Limits{{RunningActions: 0, WorldClaims: 4, OwnResources: 64}, {RunningActions: 16, WorldClaims: -1, OwnResources: 64}, {RunningActions: 16, WorldClaims: 4, OwnResources: 65}} {
+		if _, err := Load(&Registry{}, fstest.MapFS{}, 1, WithLimits(bad)); err == nil {
+			t.Fatalf("limits %+v loaded", bad)
+		}
+	}
+	one := DefaultLimits()
+	one.RunningActions, one.OwnResources = 1, 2
+	ty, s, body := newToyIn(t, nil, WithLimits(one))
+	ty.want = 2
+	mustStep(t, s)
+	if n := running(s, body); n != 1 {
+		t.Fatalf("running %d actions under a limit of 1", n)
+	}
+	arm, _ := content.Lookup[templates.TemplateDefinition](s.Content, "arm")
+	extra, _ := s.Templates.Spawn(arm)
+	mustStep(t, s)
+	s.World.ResourceOf.Relate(s.World, extra, body)
+	if err := s.Step(); err == nil || !strings.Contains(err.Error(), "at most 2 own resources") {
+		t.Fatalf("a third own resource under a limit of 2 gave %v", err)
+	}
+	var buf bytes.Buffer
+	if err := s.Save(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resume(&ty.r, toyData(toyActions), &buf); err == nil {
+		t.Fatal("resumed a save made under other limits")
+	}
+}
+
+// apply applies the queued commands outside a tick and returns the errors they met.
+func apply(s *Engine) (errs []error) {
+	s.log.Apply(func(err error) { errs = append(errs, err) }, s.halted)
+	return errs
+}
 
 func TestMissingClaimedPartBlocksStart(t *testing.T) {
 	_, s, body := newToy(t)
@@ -1033,15 +1087,19 @@ type reachParameters struct {
 }
 
 func TestEffectStartsActionSameTick(t *testing.T) {
-	var r engine.Registry
+	var r Registry
 	var post core.Entity
 	var flinch core.Reference[actions.ActionDefinition]
 	err := errors.Join(
-		rules.Policy(r.Rules(), "idle", func(c *rules.Context, buf []actions.Intent) []actions.Intent { return buf }),
-		rules.Effect(r.Rules(), "strike", func(c *rules.Context, p reachParameters) {
-			c.Actions.Start(actions.Intent{Agent: c.Intent.Target, Action: flinch, Aim: core.Point{X: p.Reach}})
+		rules.Policy(r.Rules(), "idle", func(c *rules.Context, buf []actions.Intent) ([]actions.Intent, error) { return buf, nil }),
+		rules.Effect(r.Rules(), "strike", func(c *rules.Context, p reachParameters) error {
+			c.Actions.Start(actions.Intent{Agent: c.Intent.Object, Action: flinch, Object: c.Agent})
+			return nil
 		}),
-		rules.Claim(r.Rules(), "grab", func(c *rules.Context, _ struct{}, cl *actions.Claims) { cl.World = append(cl.World, post) }),
+		rules.Claim(r.Rules(), "grab", func(c *rules.Context, _ struct{}, cl *actions.Claims) error {
+			cl.World = append(cl.World, post)
+			return nil
+		}),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1062,7 +1120,7 @@ claim = { use = "grab" }
 [[action.flinch.phase]]
 ticks = 5
 `)}}
-	s, err := engine.Load(&r, data, 1)
+	s, err := Load(&r, data, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1070,16 +1128,16 @@ ticks = 5
 	postT, _ := content.Lookup[templates.TemplateDefinition](s.Content, "post")
 	strike, _ := content.Lookup[actions.ActionDefinition](s.Content, "strike")
 	flinch, _ = content.Lookup[actions.ActionDefinition](s.Content, "flinch")
-	a, _ := s.Templates.Spawn(fighter, core.Point{})
-	b, _ := s.Templates.Spawn(fighter, core.Point{})
-	post, _ = s.Templates.Spawn(postT, core.Point{})
+	a, _ := s.Templates.Spawn(fighter)
+	b, _ := s.Templates.Spawn(fighter)
+	post, _ = s.Templates.Spawn(postT)
 	mustStep(t, s)
 	tick := s.Tick()
-	s.Actions.Start(actions.Intent{Agent: a, Target: b, Action: strike})
+	s.Actions.Start(actions.Intent{Agent: a, Action: strike, Object: b})
 	mustStep(t, s)
 	h := s.Actions.Held.Get(s.World, post)
 	st, _ := s.Actions.Running.Get(s.World, b).State(s.Actions, 0, nil)
-	if h == nil || h.Agent() != b || running(s, b) != 1 || st.Elapsed != 1 || st.Intent.Aim.X != 1.5 || s.Tick() != tick+1 {
+	if h == nil || h.Agent() != b || running(s, b) != 1 || st.Elapsed != 1 || st.Intent.Object != a || s.Tick() != tick+1 {
 		t.Fatalf("flinch not started by the strike in the same tick: held %v, %d running, %+v", h, running(s, b), st)
 	}
 	s.Actions.Start(actions.Intent{Agent: b, Action: flinch}) // its post is held: doesn't start
@@ -1097,10 +1155,10 @@ ticks = 5
 func TestResourcesOrderSurvivesResume(t *testing.T) {
 	ty, s, _ := newToy(t)
 	arm, _ := content.Lookup[templates.TemplateDefinition](s.Content, "arm")
-	owner, _ := s.Templates.Spawn(arm, core.Point{})
+	owner, _ := s.Templates.Spawn(arm)
 	var parts []core.Entity
 	for range 6 {
-		p, _ := s.Templates.Spawn(arm, core.Point{})
+		p, _ := s.Templates.Spawn(arm)
 		parts = append(parts, p)
 	}
 	mustStep(t, s)
@@ -1116,22 +1174,26 @@ func TestResourcesOrderSurvivesResume(t *testing.T) {
 	if err := s.Save(&buf); err != nil {
 		t.Fatal(err)
 	}
-	c, err := engine.Resume(&ty.r, toyData(toyActions), &buf)
+	c, err := Resume(&ty.r, toyData(toyActions), &buf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after := slices.Collect(c.World.Resources(owner)); !slices.Equal(after, before) {
+	var after []core.Entity
+	for r := range c.World.Resources(carried(c, owner)) {
+		after = append(after, carried(s, r))
+	}
+	if !slices.Equal(after, before) {
 		t.Fatalf("resources %v after Resume, want %v", after, before)
 	}
 }
 
 // queueEveryCommand queues one command of every kind a game can issue, without committing them.
-func queueEveryCommand(t *testing.T) (*toy, *engine.Engine) {
+func queueEveryCommand(t *testing.T) (*toy, *Engine) {
 	t.Helper()
 	ty, s, e := newToy(t)
 	body, _ := content.Lookup[templates.TemplateDefinition](s.Content, "body")
 	trigger, _ := content.Lookup[actions.TriggerDefinition](s.Content, "arm_poke")
-	other, _ := s.Templates.Spawn(body, core.Point{X: 1})
+	other, _ := s.Templates.Spawn(body)
 	ty.hp.Add(s.World, e, hp{V: 3})
 	ty.limb.Remove(s.World, e)
 	s.Triggers.Add(e, trigger)
@@ -1155,7 +1217,7 @@ func TestSaveWithQueuedCommandsResumes(t *testing.T) {
 	if !strings.Contains(buf.String(), `"Cmds":[{`) {
 		t.Fatal("the save holds no queued commands")
 	}
-	c, err := engine.Resume(&ty.r, toyData(toyActions), &buf)
+	c, err := Resume(&ty.r, toyData(toyActions), &buf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1163,13 +1225,36 @@ func TestSaveWithQueuedCommandsResumes(t *testing.T) {
 		t.Fatal("resumed state hashes differently from the saved one")
 	}
 	for range 6 {
-		errA, errC := a.Step(core.Input{}), c.Step(core.Input{})
+		errA, errC := a.Step(), c.Step()
 		if (errA == nil) != (errC == nil) {
 			t.Fatalf("original returned %v, resumed %v", errA, errC)
 		}
 	}
 	if c.Hash() != a.Hash() {
 		t.Fatal("resumed simulation diverged from the original")
+	}
+}
+
+func TestRuleErrorStopsTheTickAndFailsTheEngine(t *testing.T) {
+	ty, s, _ := newToy(t)
+	mustStep(t, s)
+	boom := errors.New("boom")
+	ty.fail, ty.want = boom, 1
+	tick := s.Tick()
+	err := s.Step()
+	var re *RuleError
+	if !errors.As(err, &re) || !errors.Is(err, boom) || re.Tick != tick || re.System != "decide" || re.Rule != `policy "plan"` {
+		t.Fatalf("Step returned %v, want boom from policy plan in decide at tick %d", err, tick)
+	}
+	if s.Tick() != tick || len(ty.log) != 0 {
+		t.Fatal("the tick went on after the error")
+	}
+	ty.fail = nil
+	if again := s.Step(); again != err {
+		t.Fatalf("the next Step returned %v, want the same error", again)
+	}
+	if s.Hash() == 0 || !errors.Is(s.Save(io.Discard), boom) {
+		t.Fatal("want Hash to work and Save to refuse a failed engine")
 	}
 }
 
@@ -1210,7 +1295,7 @@ func TestTamperedSaveReturnsErrors(t *testing.T) {
 					t.Errorf("%s: Resume panicked: %v", name, r)
 				}
 			}()
-			if _, err := engine.Resume(&ty.r, toyData(toyActions), bytes.NewReader(bad)); err == nil {
+			if _, err := Resume(&ty.r, toyData(toyActions), bytes.NewReader(bad)); err == nil {
 				t.Errorf("%s: Resume accepted the save", name)
 			}
 		}()
@@ -1227,5 +1312,199 @@ func TestBadReferencesReturnNil(t *testing.T) {
 	swing, _ := content.Lookup[actions.ActionDefinition](s.Content, "swing")
 	if got := content.Get(s.Content, core.Reference[templates.TemplateDefinition](swing)); got != nil {
 		t.Fatalf("an action reference read as a template found %v", got)
+	}
+}
+
+type bond struct{ world.RelationMarker }
+
+type handles struct {
+	hp   world.Table[hp]
+	bond world.Links[bond]
+	poke events.Event[poke]
+	feed events.Feed[poke]
+}
+
+func newHandles(t *testing.T, extra int) (*handles, *Engine) {
+	t.Helper()
+	var r Registry
+	h := &handles{}
+	var err error
+	for i := range extra {
+		if _, err = world.Component[limb](r.World(), fmt.Sprintf("limb%d", i)); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		h.hp, err = world.Component[hp](r.World(), "hp")
+	}
+	if err == nil {
+		h.bond, err = world.Relation[bond](r.World(), "bond")
+	}
+	if err == nil {
+		h.poke, err = events.Register(r.Events(), "poke", func(p poke) core.Entity { return p.Who })
+	}
+	if err == nil {
+		h.feed, err = events.RegisterFeed[poke](r.Events())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(&r, fstest.MapFS{"t.toml": {Data: []byte("[template.t]\nhp = { v = 1 }\n")}}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, s
+}
+
+// spawnOne returns a live entity of the engine.
+func spawnOne(t *testing.T, s *Engine) core.Entity {
+	t.Helper()
+	def, _ := content.Lookup[templates.TemplateDefinition](s.Content, "t")
+	e, err := s.Templates.Spawn(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustStep(t, s)
+	return e
+}
+
+func TestHandlesOfAnotherRegistryAreSafe(t *testing.T) {
+	// With no extra tables the handles have the same numbers as the other registry's; with extra ones they lie past its end.
+	for _, extra := range []int{0, 3} {
+		a, _ := newHandles(t, extra)
+		_, sb := newHandles(t, 0)
+		e := spawnOne(t, sb)
+		if got := a.hp.Get(sb.World, e); got != nil || a.hp.Has(sb.World, e) {
+			t.Fatal("a foreign table read a component")
+		}
+		if a.hp.Add(sb.World, e, hp{V: 1}) == nil || a.hp.Remove(sb.World, e) == nil {
+			t.Fatal("a foreign table queued a change without an error")
+		}
+		a.bond.Relate(sb.World, e, e)
+		a.bond.Unrelate(sb.World, e)
+		if !a.bond.Target(sb.World, e).IsZero() {
+			t.Fatal("a foreign relation found a target")
+		}
+		for range world.Query1(sb.World, a.hp) {
+			t.Fatal("a foreign query yielded")
+		}
+		for range world.Query2(sb.World, a.hp, a.hp) {
+			t.Fatal("a foreign query yielded")
+		}
+		for range world.Query3(sb.World, a.hp, a.hp, a.hp) {
+			t.Fatal("a foreign query yielded")
+		}
+		for range world.Query4(sb.World, a.hp, a.hp, a.hp, a.hp) {
+			t.Fatal("a foreign query yielded")
+		}
+		a.poke.Emit(sb.Events, poke{})
+		a.feed.Present(sb.Events, poke{})
+		if got := a.feed.Drain(sb.Events, nil); len(got) != 0 {
+			t.Fatalf("drained %v from a foreign feed", got)
+		}
+		if err := sb.Step(); err != nil {
+			t.Fatal(err)
+		}
+		var zero handles
+		if zero.hp.Get(sb.World, e) != nil || zero.hp.Add(sb.World, e, hp{}) == nil || !zero.bond.Target(sb.World, e).IsZero() {
+			t.Fatal("a zero handle reached a table")
+		}
+	}
+}
+
+func TestEntityOfAnotherWorldIsNotAlive(t *testing.T) {
+	ha, sa := newHandles(t, 0)
+	_, sb := newHandles(t, 0)
+	var far core.Entity
+	for range 50 {
+		far = spawnOne(t, sa)
+	}
+	if sb.World.Alive(far) || ha.hp.Get(sb.World, far) != nil || !sb.World.OwnerOf(far).IsZero() {
+		t.Fatal("an entity past the world's pool was alive")
+	}
+}
+
+type sealedRelation struct{ world.RelationMarker }
+
+type sealedDefinition struct{}
+
+func TestRegistrationAfterLoadReturnsError(t *testing.T) {
+	var r Registry
+	ev, err := events.Register(r.Events(), "poke", func(p poke) core.Entity { return p.Who })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(&r, fstest.MapFS{}, 1); err != nil {
+		t.Fatal(err)
+	}
+	noop := func(*rules.Environment, *rand.Rand) error { return nil }
+	registrations := map[string]func() error{
+		"component": func() error { _, err := world.Component[hp](r.World(), "hp"); return err },
+		"relation":  func() error { _, err := world.Relation[sealedRelation](r.World(), "sealed"); return err },
+		"mode":      func() error { _, err := r.World().RegisterMode("play"); return err },
+		"reserve":   func() error { return r.World().Reserve("key") },
+		"kind":      func() error { _, err := content.Register[sealedDefinition](r.Content(), "sealed"); return err },
+		"event": func() error {
+			_, err := events.Register(r.Events(), "late", func(p poke) core.Entity { return p.Who })
+			return err
+		},
+		"feed":   func() error { _, err := events.RegisterFeed[poke](r.Events()); return err },
+		"module": func() error { return module.Register(r.Modules(), "m", newTestModule) },
+		"input": func() error {
+			_, err := events.RegisterInput(r.Events(), "input", func(n nudge) core.Entity { return n.Who })
+			return err
+		},
+		"check": func() error {
+			return rules.Check(r.Rules(), "c", func(*rules.Context, struct{}) (bool, error) { return true, nil })
+		},
+		"claim": func() error {
+			return rules.Claim(r.Rules(), "c", func(*rules.Context, struct{}, *actions.Claims) error { return nil })
+		},
+		"effect": func() error { return rules.Effect(r.Rules(), "e", func(*rules.Context, struct{}) error { return nil }) },
+		"policy": func() error {
+			return rules.Policy(r.Rules(), "p", func(_ *rules.Context, b []actions.Intent) ([]actions.Intent, error) { return b, nil })
+		},
+		"schedule": func() error {
+			return rules.Schedule(r.Rules(), func(_ *rules.Environment, b []core.Entity) ([]core.Entity, error) { return b, nil })
+		},
+		"reaction": func() error { return rules.On(r.Rules(), ev, func(*rules.Context, poke) error { return nil }, 0) },
+		"system":   func() error { return rules.System(r.Rules(), "s", actions.Decide, nil, noop) },
+	}
+	for name, register := range registrations {
+		if err := register(); !errors.Is(err, sealing.ErrSealed) {
+			t.Errorf("%s registered after Load with error %v, want the sealed error", name, err)
+		}
+	}
+}
+
+func TestSealedRegistryBuildsManyEngines(t *testing.T) {
+	var r Registry
+	if _, err := r.World().RegisterMode("play"); err != nil {
+		t.Fatal(err)
+	}
+	first, err := Load(&r, fstest.MapFS{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Load(&r, fstest.MapFS{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Hash() != second.Hash() {
+		t.Fatal("two loads from one registry differ")
+	}
+	var save bytes.Buffer
+	if err := first.Save(&save); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := Resume(&r, fstest.MapFS{}, &save)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Hash() != first.Hash() {
+		t.Fatal("resume from a sealed registry differs")
+	}
+	if _, err := r.World().RegisterMode("late"); err == nil {
+		t.Fatal("registration after Resume succeeded")
 	}
 }
